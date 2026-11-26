@@ -27,7 +27,7 @@ const (
 	ReasonEndpoint        = "endpoint not allowed"
 	ReasonCommentProperty = "comment property calls are not allowed"
 	ReasonProject         = "project not in grant"
-	ReasonLevel           = "write grant required"
+	ReasonLevel           = "write level required for project"
 	ReasonQuery           = "query not allowed"
 	ReasonBody            = "request body not allowed"
 	ReasonJQL             = "jql outside the accepted grammar"
@@ -297,9 +297,6 @@ func Authorize(g *config.Grant, req Request) (*Decision, *Denial) {
 	if r == nil {
 		return d, denial
 	}
-	if r.write && !g.CanWrite() {
-		return d, deny(ReasonLevel)
-	}
 	if d.propKey != "" && !propAllowed(g.Repository, d.propKey, req.Method) {
 		return d, deny(ReasonPropertyKey)
 	}
@@ -557,6 +554,12 @@ func checkCreateIssue(g *config.Grant, obj map[string]any, d *Decision) *Denial 
 	}
 	if !g.HasProject(key) {
 		return deny(ReasonProject)
+	}
+	// The create happens in this project, so the level it needs is
+	// known here. Write routes naming an issue key are checked after
+	// the pre-flight resolves the issue's project, in the server.
+	if !g.CanWrite(key) {
+		return deny(ReasonLevel)
 	}
 	if p, present := fields["parent"]; present {
 		pk, ok := exactlyKey(p, "key")

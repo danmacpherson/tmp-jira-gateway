@@ -34,14 +34,21 @@ ENV_KEYS = (
     "MEMORY",
     "MAX_RESPONSE_BYTES",
     "FILTER_SLOTS",
+    "CLOUD_ID",
+    "GRANTS_PROPERTY_KEY",
+    "GRANTS_REFRESH_SECONDS",
 )
 INT_KEYS = ("MAX_INSTANCES", "CONCURRENCY", "CPU", "MAX_RESPONSE_BYTES", "FILTER_SLOTS")
+# These may be empty: an empty GRANTS_PROPERTY_KEY renders the static grants file
+# instead of fetching grants from Jira (and CLOUD_ID goes with it).
+OPTIONAL_EMPTY = ("CLOUD_ID", "GRANTS_PROPERTY_KEY")
 # This deploy is for a dev project only: the project id must have "dev" as one of its
 # hyphen-separated parts and must not have "prod" or "production" as one.
 PROJECT_ID = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
 # Your own project id goes in this git-ignored file as P=<id>, not in gateway.env.
 LOCAL_ENV = "gateway.local.env"
-LOCAL_KEYS = ("P",)
+# gateway.local.env may also override CLOUD_ID with the real site's cloud id.
+LOCAL_KEYS = ("P", "CLOUD_ID")
 # Memory budget per request in flight, in copies of a maximum-size response: the read
 # buffer (up to 2 copies while it grows) plus the filter (measured at about 3 copies by
 # internal/respfilter TestStripMemoryBudget, which asserts at most 12). 12 is the
@@ -57,6 +64,8 @@ REPO = re.compile(r"^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$")
 DIGITS = re.compile(r"^[0-9]{1,20}$")
 CLOUD_ID = re.compile(r"^[A-Za-z0-9-]{1,64}$")
 PROJECT = re.compile(r"^[A-Z][A-Z0-9_]+$")
+# The Jira project entity property holding grant values (set with jira-props).
+GRANTS_PROPERTY_KEY_RE = re.compile(r"^[A-Za-z0-9._-]{1,255}$")
 GRANT_KEYS = {"repository", "repository_id", "repository_owner_id", "cloudId", "level", "projects"}
 
 
@@ -68,7 +77,11 @@ def load_env() -> dict:
         if not line or line.startswith("#"):
             continue
         key, sep, value = line.partition("=")
-        if not sep or key not in ENV_KEYS or not SAFE_VALUE.match(value):
+        if not sep or key not in ENV_KEYS:
+            raise ValueError(f"gateway.env:{n}: expected KEY=VALUE with KEY in {ENV_KEYS} and a plain value")
+        if value == "" and key not in OPTIONAL_EMPTY:
+            raise ValueError(f"gateway.env:{n}: {key} must not be empty")
+        if value and not SAFE_VALUE.match(value):
             raise ValueError(f"gateway.env:{n}: expected KEY=VALUE with KEY in {ENV_KEYS} and a plain value")
         if key in env:
             raise ValueError(f"gateway.env:{n}: duplicate {key}")
@@ -82,7 +95,7 @@ def load_env() -> dict:
                 continue
             key, sep, value = line.partition("=")
             if not sep or key not in LOCAL_KEYS or key in seen or not SAFE_VALUE.match(value):
-                raise ValueError(f"{LOCAL_ENV}:{n}: expected one KEY=VALUE with KEY in {LOCAL_KEYS} and a plain value")
+                raise ValueError(f"{LOCAL_ENV}:{n}: expected KEY=VALUE with KEY in {LOCAL_KEYS} and a plain value")
             seen.add(key)
             env[key] = value
     missing = [k for k in ENV_KEYS if k not in env]
@@ -110,6 +123,18 @@ def load_env() -> dict:
         )
     if int(env["FILTER_SLOTS"]) > 16:
         raise ValueError("gateway.env: FILTER_SLOTS must be at most 16")
+    # Dynamic grants: the property key names the Jira project entity property that
+    # holds grant values; CLOUD_ID is the site the gateway scans.
+    r = env["GRANTS_REFRESH_SECONDS"]
+    if not r.isdigit() or (int(r) != 0 and not 60 <= int(r) <= 3600):
+        raise ValueError("gateway.env: GRANTS_REFRESH_SECONDS must be 0 or between 60 and 3600")
+    if env["GRANTS_PROPERTY_KEY"]:
+        if not CLOUD_ID.match(env["CLOUD_ID"]):
+            raise ValueError("gateway.env: CLOUD_ID is required when GRANTS_PROPERTY_KEY is set")
+        if not GRANTS_PROPERTY_KEY_RE.match(env["GRANTS_PROPERTY_KEY"]):
+            raise ValueError("gateway.env: GRANTS_PROPERTY_KEY must be a property key")
+    elif env["CLOUD_ID"]:
+        raise ValueError("gateway.env: CLOUD_ID is only used with GRANTS_PROPERTY_KEY")
     return env
 
 
@@ -129,10 +154,17 @@ def no_duplicates(pairs):
 
 
 def load_grants(path: Path) -> list:
+    """Load and validate the static grants file.
+
+    Several entries for one repository are merged (one level per project), so a
+    repository may read one project and write another; entries that disagree about a
+    repository's ids or that grant one project at two levels are refused.
+    """
     grants = json.loads(path.read_text(), object_pairs_hook=no_duplicates)
     if not isinstance(grants, list) or not grants:
         raise ValueError(f"{path.name}: expected a non-empty JSON list of grants")
-    repos, ids = set(), set()
+    merged: dict = {}  # repository → {ids, cloudId, levels: {project: level}}
+    ids: dict = {}  # repository_id → repository
     for g in grants:
         if not isinstance(g, dict) or set(g) != GRANT_KEYS:
             raise ValueError(f"{path.name}: each grant needs exactly {sorted(GRANT_KEYS)}: {g!r}")
@@ -148,11 +180,38 @@ def load_grants(path: Path) -> list:
         projects = g["projects"]
         if not isinstance(projects, list) or not projects or not all(isinstance(p, str) and PROJECT.match(p) for p in projects):
             raise ValueError(f"{path.name}: {g['repository']}: projects must be a non-empty list of project keys")
-        if g["repository"] in repos or g["repository_id"] in ids:
-            raise ValueError(f"{path.name}: duplicate grant for {g['repository']}")
-        repos.add(g["repository"])
-        ids.add(g["repository_id"])
-    return grants
+        repo = g["repository"]
+        prev = merged.get(repo)
+        if prev is None:
+            other = ids.get(g["repository_id"])
+            if other is not None and other != repo:
+                raise ValueError(f"{path.name}: repository_id {g['repository_id']} is granted to both {other} and {repo}")
+            merged[repo] = {
+                "repository_id": g["repository_id"],
+                "repository_owner_id": g["repository_owner_id"],
+                "cloudId": g["cloudId"],
+                "levels": {p: g["level"] for p in projects},
+            }
+            ids[g["repository_id"]] = repo
+            continue
+        for k in ("repository_id", "repository_owner_id", "cloudId"):
+            if prev[k] != g[k]:
+                raise ValueError(f"{path.name}: {repo}: {k} differs between entries for one repository")
+        for p in projects:
+            if prev["levels"].get(p, g["level"]) != g["level"]:
+                raise ValueError(f"{path.name}: {repo}: project {p} is granted at both levels")
+            prev["levels"][p] = g["level"]
+    # One entry per repository and level, sorted, so the rendered file is stable.
+    out = []
+    for repo in sorted(merged):
+        m = merged[repo]
+        for level in ("read", "write"):
+            ps = sorted(p for p, lvl in m["levels"].items() if lvl == level)
+            if ps:
+                out.append({"repository": repo, "repository_id": m["repository_id"],
+                            "repository_owner_id": m["repository_owner_id"], "cloudId": m["cloudId"],
+                            "level": level, "projects": ps})
+    return out
 
 
 def render(grants_path: Path) -> str:
@@ -162,7 +221,15 @@ def render(grants_path: Path) -> str:
     cfg["audience"] = env["AUD"]
     cfg["max_response_bytes"] = int(env["MAX_RESPONSE_BYTES"])
     cfg["filter_slots"] = int(env["FILTER_SLOTS"])
-    cfg["grants"] = load_grants(grants_path)
+    if env["GRANTS_PROPERTY_KEY"]:
+        # Dynamic grants: the gateway fetches the table from the Jira site's project
+        # entity properties at startup (fail closed) and refreshes it; no static file.
+        cfg["cloud_id"] = env["CLOUD_ID"]
+        cfg["grants_property_key"] = env["GRANTS_PROPERTY_KEY"]
+        cfg["grants_refresh_seconds"] = int(env["GRANTS_REFRESH_SECONDS"])
+        cfg["grants"] = []
+    else:
+        cfg["grants"] = load_grants(grants_path)
     return json.dumps(cfg, indent=2, sort_keys=True) + "\n"
 
 

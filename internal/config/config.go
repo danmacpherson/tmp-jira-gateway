@@ -26,6 +26,11 @@ const (
 	maxPreflightCache       = 300
 	DefaultFilterSlots      = 2
 	maxFilterSlots          = 16
+	// Dynamic grants: how often the table fetched from Jira is
+	// refreshed. 0 means the startup fetch only.
+	DefaultGrantsRefresh = 300
+	minGrantsRefresh     = 60
+	maxGrantsRefresh     = 3600
 )
 
 // Grant levels.
@@ -35,27 +40,138 @@ const (
 )
 
 // Grant is one repository's access: its identity (all three values must
-// match the caller's token), the Jira site and the projects it may reach.
+// match the caller's token), the Jira site, and the level (read or
+// write) at which each project may be reached. Several entries for one
+// repository in the config file — or properties on several Jira
+// projects naming it — are merged into one Grant, so a repository may
+// read one project and write another.
 type Grant struct {
+	Repository        string
+	RepositoryID      string
+	RepositoryOwnerID string
+	CloudID           string
+
+	projectLevel map[string]string
+}
+
+// grantEntry is the config file's shape of one grants-array element:
+// one level applied to each of the entry's projects.
+type grantEntry struct {
 	Repository        string   `json:"repository"`
 	RepositoryID      string   `json:"repository_id"`
 	RepositoryOwnerID string   `json:"repository_owner_id"`
 	CloudID           string   `json:"cloudId"`
 	Level             string   `json:"level"`
 	Projects          []string `json:"projects"`
-
-	projectSet map[string]bool
 }
 
-// HasProject reports whether key is one of the grant's projects.
-func (g *Grant) HasProject(key string) bool { return g.projectSet[key] }
+// UnmarshalJSON reads one grants-array element. Field validation
+// happens once the whole file is parsed (Parse); unknown fields are
+// refused here.
+func (g *Grant) UnmarshalJSON(data []byte) error {
+	var e grantEntry
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&e); err != nil {
+		return err
+	}
+	g.Repository, g.RepositoryID, g.RepositoryOwnerID, g.CloudID = e.Repository, e.RepositoryID, e.RepositoryOwnerID, e.CloudID
+	g.projectLevel = make(map[string]string, len(e.Projects))
+	for _, p := range e.Projects {
+		g.projectLevel[p] = e.Level
+	}
+	return nil
+}
 
-// ProjectSet returns the grant's projects as a set. Callers must not
-// modify it.
-func (g *Grant) ProjectSet() map[string]bool { return g.projectSet }
+// NewGrant returns a Grant reaching one project at one level, after
+// validating every field. It is the constructor behind both the config
+// file's entries and the dynamic fetcher's Jira property values.
+func NewGrant(repository, repositoryID, repositoryOwnerID, cloudID, project, level string) (*Grant, error) {
+	g := &Grant{Repository: repository, RepositoryID: repositoryID, RepositoryOwnerID: repositoryOwnerID, CloudID: cloudID,
+		projectLevel: map[string]string{project: level}}
+	if err := g.validate(); err != nil {
+		return nil, err
+	}
+	return g, nil
+}
 
-// CanWrite reports whether the grant allows write calls.
-func (g *Grant) CanWrite() bool { return g.Level == LevelWrite }
+// AddProject reaches one more project at level. A project already
+// reached at another level is a conflict; nothing is changed then.
+func (g *Grant) AddProject(project, level string) error {
+	if !projectKeyRe.MatchString(project) {
+		return fmt.Errorf("%s: %q is not a project key", g.Repository, project)
+	}
+	if level != LevelRead && level != LevelWrite {
+		return fmt.Errorf("%s: level must be read or write", g.Repository)
+	}
+	if prev, ok := g.projectLevel[project]; ok && prev != level {
+		return fmt.Errorf("%s: project %s is granted at both levels", g.Repository, project)
+	}
+	g.projectLevel[project] = level
+	return nil
+}
+
+func (g *Grant) validate() error {
+	if !repoRe.MatchString(g.Repository) {
+		return fmt.Errorf("%q is not owner/name", g.Repository)
+	}
+	if !digitsRe.MatchString(g.RepositoryID) || !digitsRe.MatchString(g.RepositoryOwnerID) {
+		return fmt.Errorf("%s: repository_id and repository_owner_id must be digit strings", g.Repository)
+	}
+	if !cloudIDRe.MatchString(g.CloudID) {
+		return fmt.Errorf("%s: cloudId is not a cloud id", g.Repository)
+	}
+	if len(g.projectLevel) == 0 {
+		return fmt.Errorf("%s: at least one project is required", g.Repository)
+	}
+	for p, lvl := range g.projectLevel {
+		if !projectKeyRe.MatchString(p) {
+			return fmt.Errorf("%s: %q is not a project key", g.Repository, p)
+		}
+		if lvl != LevelRead && lvl != LevelWrite {
+			return fmt.Errorf("%s: level must be read or write", g.Repository)
+		}
+	}
+	return nil
+}
+
+// LevelFor returns the level project is granted at.
+func (g *Grant) LevelFor(project string) (string, bool) {
+	lvl, ok := g.projectLevel[project]
+	return lvl, ok
+}
+
+// HasProject reports whether project is granted at any level.
+func (g *Grant) HasProject(project string) bool {
+	_, ok := g.projectLevel[project]
+	return ok
+}
+
+// CanWrite reports whether project is granted at write level.
+func (g *Grant) CanWrite(project string) bool { return g.projectLevel[project] == LevelWrite }
+
+// HasWrite reports whether any project is granted at write level.
+func (g *Grant) HasWrite() bool {
+	for _, lvl := range g.projectLevel {
+		if lvl == LevelWrite {
+			return true
+		}
+	}
+	return false
+}
+
+// ProjectSet returns a copy of the granted project keys, whatever their
+// level.
+func (g *Grant) ProjectSet() map[string]bool {
+	set := make(map[string]bool, len(g.projectLevel))
+	for p := range g.projectLevel {
+		set[p] = true
+	}
+	return set
+}
+
+// ValidProjectKey reports whether s has the shape of a Jira project key.
+func ValidProjectKey(s string) bool { return projectKeyRe.MatchString(s) }
 
 // Config is the gateway's configuration. The OAuth client values are read
 // from the four files named here (Secret Manager mounts), never from the
@@ -88,6 +204,21 @@ type Config struct {
 	// re-encoded) at once; excess callers wait up to 5 s, then get 503.
 	FilterSlots int `json:"filter_slots"`
 
+	// CloudID is the Jira site the dynamic grant fetch walks: required
+	// with GrantsPropertyKey, refused without it.
+	CloudID string `json:"cloud_id"`
+
+	// GrantsPropertyKey, when set, names the Jira project entity
+	// property that holds grant values: the grant table is then fetched
+	// from Jira at startup (fail closed) and refreshed, instead of being
+	// read from Grants.
+	GrantsPropertyKey string `json:"grants_property_key"`
+
+	// GrantsRefreshSeconds is how often the dynamic table is refreshed,
+	// and the shortest window for a fetch a lookup miss triggers; 0
+	// means the startup fetch only. Unset means DefaultGrantsRefresh.
+	GrantsRefreshSeconds *int `json:"grants_refresh_seconds"`
+
 	Grants []*Grant `json:"grants"`
 
 	byRepo map[string]*Grant
@@ -101,6 +232,9 @@ var (
 	digitsRe     = regexp.MustCompile(`^[0-9]{1,20}$`)
 	cloudIDRe    = regexp.MustCompile(`^[A-Za-z0-9-]{1,64}$`)
 	projectKeyRe = regexp.MustCompile(`^[A-Z][A-Z0-9_]+$`)
+	// The dynamic grant property key, chosen by the operator (for
+	// example fullsend.gateway.grant).
+	grantsPropertyKeyRe = regexp.MustCompile(`^[A-Za-z0-9._-]{1,255}$`)
 )
 
 // Load reads and validates the config file at path.
@@ -112,7 +246,8 @@ func Load(path string) (*Config, error) {
 	return Parse(data)
 }
 
-// Parse validates config data: strict JSON, no unknown fields.
+// Parse validates config data: strict JSON, no unknown fields. It makes
+// no network call, so -check stays offline in dynamic mode too.
 func Parse(data []byte) (*Config, error) {
 	if _, err := strictjson.ParseObject(data); err != nil {
 		return nil, fmt.Errorf("config: not a strict JSON object (duplicate keys, trailing data or bad syntax)")
@@ -175,51 +310,83 @@ func (c *Config) applyDefaultsAndValidate() error {
 			return fmt.Errorf("%s: %w", name, err)
 		}
 	}
-	if len(c.Grants) == 0 {
-		return fmt.Errorf("grants: at least one grant is required")
+
+	dynamic := c.GrantsPropertyKey != ""
+	if dynamic {
+		if !cloudIDRe.MatchString(c.CloudID) {
+			return fmt.Errorf("cloud_id is required with grants_property_key")
+		}
+		if !grantsPropertyKeyRe.MatchString(c.GrantsPropertyKey) {
+			return fmt.Errorf("grants_property_key is not a property key")
+		}
+	} else {
+		if c.CloudID != "" {
+			return fmt.Errorf("cloud_id is only used with grants_property_key")
+		}
+		if c.GrantsRefreshSeconds != nil {
+			return fmt.Errorf("grants_refresh_seconds is only used with grants_property_key")
+		}
 	}
+	if c.GrantsRefreshSeconds == nil {
+		d := DefaultGrantsRefresh
+		c.GrantsRefreshSeconds = &d
+	}
+	if r := *c.GrantsRefreshSeconds; r != 0 && (r < minGrantsRefresh || r > maxGrantsRefresh) {
+		return fmt.Errorf("grants_refresh_seconds must be 0 or between %d and %d", minGrantsRefresh, maxGrantsRefresh)
+	}
+
+	if dynamic && len(c.Grants) != 0 {
+		return fmt.Errorf("grants: a static grants array and grants_property_key are mutually exclusive")
+	}
+	if !dynamic && len(c.Grants) == 0 {
+		return fmt.Errorf("grants: at least one grant is required (or grants_property_key to fetch them from Jira)")
+	}
+
+	// Merge entries for one repository; a project reached at two
+	// levels, or a repository_id shared by two repositories, is a
+	// conflict.
 	c.byRepo = map[string]*Grant{}
-	ids := map[string]bool{}
-	var needRead, needWrite bool
+	ids := map[string]string{}
+	merged := make([]*Grant, 0, len(c.Grants))
 	for i, g := range c.Grants {
 		if g == nil {
 			return fmt.Errorf("grants[%d]: null", i)
 		}
-		if !repoRe.MatchString(g.Repository) {
-			return fmt.Errorf("grants[%d]: repository must be owner/name", i)
+		if err := g.validate(); err != nil {
+			return fmt.Errorf("grants[%d]: %w", i, err)
 		}
-		if !digitsRe.MatchString(g.RepositoryID) || !digitsRe.MatchString(g.RepositoryOwnerID) {
-			return fmt.Errorf("grants[%d] (%s): repository_id and repository_owner_id must be digit strings", i, g.Repository)
+		if other, ok := ids[g.RepositoryID]; ok && other != g.Repository {
+			return fmt.Errorf("grants[%d]: repository_id already granted to %s", i, other)
 		}
-		if !cloudIDRe.MatchString(g.CloudID) {
-			return fmt.Errorf("grants[%d] (%s): cloudId is not a cloud id", i, g.Repository)
-		}
-		switch g.Level {
-		case LevelRead:
-			needRead = true
-		case LevelWrite:
-			needWrite = true
-		default:
-			return fmt.Errorf("grants[%d] (%s): level must be read or write", i, g.Repository)
-		}
-		if len(g.Projects) == 0 {
-			return fmt.Errorf("grants[%d] (%s): at least one project is required", i, g.Repository)
-		}
-		g.projectSet = map[string]bool{}
-		for _, p := range g.Projects {
-			if !projectKeyRe.MatchString(p) {
-				return fmt.Errorf("grants[%d] (%s): %q is not a project key", i, g.Repository, p)
+		if prev := c.byRepo[g.Repository]; prev != nil {
+			if prev.RepositoryID != g.RepositoryID || prev.RepositoryOwnerID != g.RepositoryOwnerID || prev.CloudID != g.CloudID {
+				return fmt.Errorf("grants[%d] (%s): ids or cloud id differ between entries for one repository", i, g.Repository)
 			}
-			g.projectSet[p] = true
-		}
-		if c.byRepo[g.Repository] != nil || ids[g.RepositoryID] {
-			return fmt.Errorf("grants[%d] (%s): duplicate repository or repository_id", i, g.Repository)
+			for p, lvl := range g.projectLevel {
+				if err := prev.AddProject(p, lvl); err != nil {
+					return fmt.Errorf("grants[%d]: %w", i, err)
+				}
+			}
+			continue
 		}
 		c.byRepo[g.Repository] = g
-		ids[g.RepositoryID] = true
+		ids[g.RepositoryID] = g.Repository
+		merged = append(merged, g)
+	}
+	c.Grants = merged
+
+	// The read client serves every read route and the dynamic fetch;
+	// the write client is needed only when some project is writable.
+	needRead := dynamic || len(c.byRepo) > 0
+	needWrite := false
+	for _, g := range c.byRepo {
+		if g.HasWrite() {
+			needWrite = true
+			break
+		}
 	}
 	if needRead && (c.ReadClientIDFile == "" || c.ReadClientSecretFile == "") {
-		return fmt.Errorf("read_client_id_file and read_client_secret_file are required with a read grant")
+		return fmt.Errorf("read_client_id_file and read_client_secret_file are required (every read route and the dynamic fetch use the read client)")
 	}
 	if needWrite && (c.WriteClientIDFile == "" || c.WriteClientSecretFile == "") {
 		return fmt.Errorf("write_client_id_file and write_client_secret_file are required with a write grant")

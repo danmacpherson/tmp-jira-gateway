@@ -52,11 +52,12 @@ const (
 	AuthFailed
 )
 
-// Result is a pre-flight's outcome, with the issue id when OK and Jira's
-// Retry-After on a 429.
+// Result is a pre-flight's outcome, with the issue id and project when
+// OK, and Jira's Retry-After on a 429.
 type Result struct {
 	Outcome    Outcome
 	IssueID    string
+	Project    string
 	RetryAfter string
 	Calls      int // upstream requests made (0 on a cache hit)
 }
@@ -108,21 +109,25 @@ var (
 	selfRe = regexp.MustCompile(`/rest/api/[23]/issue/([0-9]{1,18})/comment/([0-9]{1,18})$`)
 )
 
-// Issue checks key against the grant. useCache false (write routes)
-// always asks Jira. Nothing but a successful lookup is cached.
-func (r *Resolver) Issue(ctx context.Context, g *config.Grant, key string, useCache bool) Result {
+// Issue checks key against the grant. write picks the OAuth client for
+// the call (the write client on write routes, the read client on read
+// ones, whatever the grant's level on the project) and skips the cache:
+// write routes always ask Jira. Nothing but a successful lookup is
+// cached. The resolved project is returned so the caller can check the
+// level the route needs on it.
+func (r *Resolver) Issue(ctx context.Context, g *config.Grant, key string, write bool) Result {
 	ck := g.CloudID + "/" + key
-	if useCache {
+	if !write {
 		if e, hit := r.get(ck); hit {
 			if !g.HasProject(e.project) {
 				return Result{Outcome: Denied}
 			}
-			return Result{Outcome: OK, IssueID: e.id}
+			return Result{Outcome: OK, IssueID: e.id, Project: e.project}
 		}
 	}
 	ctx, cancel := context.WithTimeout(ctx, Timeout)
 	defer cancel()
-	res, err := r.up.Do(ctx, g.CanWrite(), http.MethodGet,
+	res, err := r.up.Do(ctx, write, http.MethodGet,
 		"/ex/jira/"+g.CloudID+"/rest/api/3/issue/"+key, "fields=project", nil)
 	if err != nil || res.Status != http.StatusOK {
 		out := classify(res, err)
@@ -143,16 +148,17 @@ func (r *Resolver) Issue(ctx context.Context, g *config.Grant, key string, useCa
 		return denied
 	}
 	r.put(ck, entry{id: gotID, project: projectKey})
-	return Result{Outcome: OK, IssueID: gotID, Calls: 1}
+	return Result{Outcome: OK, IssueID: gotID, Project: projectKey, Calls: 1}
 }
 
 // Comment checks that comment commentID belongs to the issue with id
 // issueID, by reading it through that issue and comparing the issue id in
-// its self URL. It is never cached.
+// its self URL. It is never cached, and always uses the write client:
+// only write routes edit or delete a comment.
 func (r *Resolver) Comment(ctx context.Context, g *config.Grant, key, issueID, commentID string) Result {
 	ctx, cancel := context.WithTimeout(ctx, Timeout)
 	defer cancel()
-	res, err := r.up.Do(ctx, g.CanWrite(), http.MethodGet,
+	res, err := r.up.Do(ctx, true, http.MethodGet,
 		"/ex/jira/"+g.CloudID+"/rest/api/3/issue/"+key+"/comment/"+commentID, "", nil)
 	if err != nil || res.Status != http.StatusOK {
 		out := classify(res, err)

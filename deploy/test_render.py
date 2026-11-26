@@ -21,6 +21,10 @@ class RenderTest(unittest.TestCase):
         patcher = mock.patch.object(render, "HERE", self.dir)
         patcher.start()
         self.addCleanup(patcher.stop)
+        # These tests render the static grants file by default; the dynamic
+        # tests switch the property key back on.
+        self.set_env("GRANTS_PROPERTY_KEY=fullsend.gateway.grant", "GRANTS_PROPERTY_KEY=")
+        self.set_env("CLOUD_ID=00000000-0000-0000-0000-000000000000", "CLOUD_ID=")
         self.grants = self.dir / "grants.example.json"
 
     def write_grants(self, value):
@@ -29,11 +33,36 @@ class RenderTest(unittest.TestCase):
     def good(self):
         return json.loads((SRC / "grants.example.json").read_text())
 
+    def set_env(self, old, new):
+        p = self.dir / "gateway.env"
+        text = p.read_text()
+        self.assertIn(old, text)
+        p.write_text(text.replace(old, new))
+
+    def enable_dynamic(self, **overrides):
+        """Rewrite the dynamic-grants keys fresh, with overrides."""
+        env = {"CLOUD_ID": "11111111-2222-3333-4444-555555555555",
+               "GRANTS_PROPERTY_KEY": "fullsend.gateway.grant",
+               "GRANTS_REFRESH_SECONDS": "300"}
+        env.update(overrides)
+        p = self.dir / "gateway.env"
+        out = []
+        for line in p.read_text().splitlines():
+            key = line.partition("=")[0]
+            if key in env:
+                out.append(f"{key}={env.pop(key)}")
+            else:
+                out.append(line)
+        for key, value in env.items():  # keys not yet present in the file
+            out.append(f"{key}={value}")
+        p.write_text("\n".join(out) + "\n")
+
     def test_example_renders(self):
         cfg = json.loads(render.render(self.grants))
         self.assertEqual(cfg["audience"], "fullsend-jira-gateway-dev")
-        self.assertEqual(len(cfg["grants"]), 2)
+        self.assertEqual(len(cfg["grants"]), 4)
         self.assertTrue(cfg["read_client_secret_file"].startswith("/etc/jira-gateway/"))
+        self.assertNotIn("grants_property_key", cfg)
 
     def test_rejections(self):
         g = self.good()
@@ -44,7 +73,9 @@ class RenderTest(unittest.TestCase):
             "lowercase project": [dict(g[0], projects=["abc"])],
             "empty projects": [dict(g[0], projects=[])],
             "bad repo": [dict(g[0], repository='x"] || true')],
-            "duplicate": [g[0], g[0]],
+            "ids differ between entries": [g[2], dict(g[3], repository_id="999999999")],
+            "level conflict": [g[0], dict(g[0], level="write")],
+            "id shared by two repos": [g[0], dict(g[2], repository_id="100000001")],
             "empty": [],
         }
         for name, grants in cases.items():
@@ -57,6 +88,45 @@ class RenderTest(unittest.TestCase):
         self.write_grants('[{"repository":"a/b","repository":"c/d"}]')
         with self.assertRaises(ValueError):
             render.render(self.grants)
+
+    def test_entries_merged_and_normalised(self):
+        # An exact duplicate is idempotent, and the mixed repository renders
+        # as one entry per level.
+        cfg = json.loads(render.render(self.grants))
+        mixed = [g for g in cfg["grants"] if g["repository"] == "example-org/example-mixed"]
+        self.assertEqual(
+            [(g["level"], g["projects"]) for g in mixed],
+            [("read", ["ABC"]), ("write", ["DEF"])],
+        )
+        self.write_grants(json.dumps(self.good() + [self.good()[2]]))
+        cfg2 = json.loads(render.render(self.grants))
+        self.assertEqual(cfg, cfg2)
+
+    def test_dynamic_render(self):
+        self.enable_dynamic()
+        cfg = json.loads(render.render(self.grants))
+        self.assertEqual(cfg["grants_property_key"], "fullsend.gateway.grant")
+        self.assertEqual(cfg["cloud_id"], "11111111-2222-3333-4444-555555555555")
+        self.assertEqual(cfg["grants_refresh_seconds"], 300)
+        self.assertEqual(cfg["grants"], [])
+
+    def test_dynamic_env_rejections(self):
+        for name, overrides in (
+            ("no cloud id", {"CLOUD_ID": ""}),
+            ("bad property key", {"GRANTS_PROPERTY_KEY": "not a key"}),
+            ("cloud id without property key", {"GRANTS_PROPERTY_KEY": ""}),
+            ("refresh too small", {"GRANTS_REFRESH_SECONDS": "30"}),
+            ("refresh too big", {"GRANTS_REFRESH_SECONDS": "3601"}),
+        ):
+            with self.subTest(name):
+                self.enable_dynamic(**overrides)
+                with self.assertRaises(ValueError):
+                    render.load_env()
+
+    def test_local_env_sets_the_cloud_id(self):
+        self.enable_dynamic()
+        (self.dir / "gateway.local.env").write_text("CLOUD_ID=99999999-8888-7777-6666-555555555555\n")
+        self.assertEqual(render.load_env()["CLOUD_ID"], "99999999-8888-7777-6666-555555555555")
 
     def test_env_shell_value(self):
         env = (self.dir / "gateway.env").read_text().replace("R=us-central1", "R=$(id)")

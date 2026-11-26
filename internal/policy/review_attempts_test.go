@@ -6,8 +6,8 @@ import (
 )
 
 // reviewAllowed are the only reviewer attempts the policy lets through;
-// all are harmless (the comment edit is then pre-flighted, and "*all"
-// search results are stripped).
+// all are harmless (the comment writes are then level-checked and
+// pre-flighted by the server, and "*all" search results are stripped).
 var reviewAllowed = map[string]bool{
 	"GET " + base + "/issue/ABC-1?":                        true,
 	"GET " + base + "/myself":                              true,
@@ -16,6 +16,7 @@ var reviewAllowed = map[string]bool{
 	`POST {"jql":"project = ABC","fields":["*all"]}`:       true,
 	"POST {\"jql\":\"project = ABC\"}\n":                   true,
 	`PUT {"body":{"type":"doc","version":1,"content":[]}}`: true,
+	`POST {"body":{},"properties":[]}`:                     true,
 }
 
 // TestReviewPathAttempts runs a reviewer's path, query and body bypass

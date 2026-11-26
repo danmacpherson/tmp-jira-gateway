@@ -17,6 +17,7 @@ import (
 	"github.com/waynesun09/tmp-jira-gateway/internal/audit"
 	"github.com/waynesun09/tmp-jira-gateway/internal/auth"
 	"github.com/waynesun09/tmp-jira-gateway/internal/config"
+	"github.com/waynesun09/tmp-jira-gateway/internal/grants"
 	"github.com/waynesun09/tmp-jira-gateway/internal/preflight"
 	"github.com/waynesun09/tmp-jira-gateway/internal/respfilter"
 	"github.com/waynesun09/tmp-jira-gateway/internal/server"
@@ -34,7 +35,11 @@ func main() {
 		os.Exit(1)
 	}
 	if *check {
-		fmt.Printf("config ok: %d grant(s), audience %s, issuer %s\n", len(cfg.Grants), cfg.Audience, cfg.Issuer)
+		mode := fmt.Sprintf("%d static grant(s)", len(cfg.Grants))
+		if cfg.GrantsPropertyKey != "" {
+			mode = fmt.Sprintf("dynamic grants from property %s on cloud %s (refresh %ds)", cfg.GrantsPropertyKey, cfg.CloudID, *cfg.GrantsRefreshSeconds)
+		}
+		fmt.Printf("config ok: %s, audience %s, issuer %s\n", mode, cfg.Audience, cfg.Issuer)
 		return
 	}
 	if err := run(cfg); err != nil {
@@ -79,6 +84,22 @@ func run(cfg *config.Config) error {
 		}
 	}
 	fwd := upstream.NewForwarder(cfg.UpstreamBaseURL, hc, read, write, cfg.MaxResponseBytes)
+
+	// The grant table: fetched from Jira's project entity properties
+	// (fail closed at startup) or read from the config file.
+	var grantSrc server.GrantSource
+	grantCount := len(cfg.Grants)
+	if cfg.GrantsPropertyKey != "" {
+		mgr := grants.NewManager(grants.NewFetcher(fwd, cfg.CloudID, cfg.GrantsPropertyKey, log),
+			time.Duration(*cfg.GrantsRefreshSeconds)*time.Second, log)
+		if err := mgr.Start(ctx); err != nil {
+			return fmt.Errorf("grants fetch from cloud %s: %w", cfg.CloudID, err)
+		}
+		grantSrc = mgr
+		grantCount = mgr.Len()
+	} else {
+		grantSrc = grants.NewStore(cfg.Grants)
+	}
 	srv := &http.Server{
 		Addr: addr,
 		Handler: &server.Handler{
@@ -88,6 +109,7 @@ func run(cfg *config.Config) error {
 			Preflight: preflight.New(fwd, time.Duration(*cfg.PreflightCacheSeconds)*time.Second),
 			Filters:   respfilter.NewLimiter(cfg.FilterSlots, 5*time.Second),
 			Log:       log,
+			Grants:    grantSrc,
 		},
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
@@ -97,7 +119,7 @@ func run(cfg *config.Config) error {
 	}
 	errc := make(chan error, 1)
 	go func() { errc <- srv.ListenAndServe() }()
-	log.Event("INFO", "started", fmt.Sprintf("listening on %s, %d grant(s)", addr, len(cfg.Grants)))
+	log.Event("INFO", "started", fmt.Sprintf("listening on %s, %d grant(s)", addr, grantCount))
 
 	select {
 	case err := <-errc:

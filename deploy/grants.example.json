@@ -14,5 +14,21 @@
     "cloudId": "00000000-0000-0000-0000-000000000000",
     "level": "write",
     "projects": ["ABC"]
+  },
+  {
+    "repository": "example-org/example-mixed",
+    "repository_id": "100000004",
+    "repository_owner_id": "200000002",
+    "cloudId": "00000000-0000-0000-0000-000000000000",
+    "level": "read",
+    "projects": ["ABC"]
+  },
+  {
+    "repository": "example-org/example-mixed",
+    "repository_id": "100000004",
+    "repository_owner_id": "200000002",
+    "cloudId": "00000000-0000-0000-0000-000000000000",
+    "level": "write",
+    "projects": ["DEF"]
   }
 ]

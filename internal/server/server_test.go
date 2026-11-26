@@ -11,6 +11,8 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -20,6 +22,7 @@ import (
 	"github.com/waynesun09/tmp-jira-gateway/internal/audit"
 	"github.com/waynesun09/tmp-jira-gateway/internal/auth"
 	"github.com/waynesun09/tmp-jira-gateway/internal/config"
+	"github.com/waynesun09/tmp-jira-gateway/internal/grants"
 	"github.com/waynesun09/tmp-jira-gateway/internal/preflight"
 	"github.com/waynesun09/tmp-jira-gateway/internal/respfilter"
 	"github.com/waynesun09/tmp-jira-gateway/internal/testissuer"
@@ -36,8 +39,9 @@ const (
 type issue struct{ id, key, project string }
 
 // atlassian is a fake token endpoint plus Jira API. It answers the
-// gateway's pre-flight calls from issues and comments, and every other
-// call with status/body, recording it in requests.
+// gateway's pre-flight calls from issues and comments, the dynamic
+// grants fetch from projects and props, and every other call with
+// status/body, recording it in requests.
 type atlassian struct {
 	srv           *httptest.Server
 	mu            sync.Mutex
@@ -45,8 +49,12 @@ type atlassian struct {
 	issues        map[string]issue
 	comments      map[string]string // comment id → issue id
 	preflights    int
-	preflightFail int    // status the pre-flight answers with, when non-zero
-	retryAfter    string // Retry-After on that answer
+	preflightAuth []string          // Authorization of each pre-flight
+	preflightFail int               // status the pre-flight answers with, when non-zero
+	retryAfter    string            // Retry-After on that answer
+	searches      int               // project/search calls (the dynamic grants fetch)
+	projects      []string          // project keys the search lists
+	props         map[string]string // project key → raw grant property
 	requests      []*http.Request
 	bodies        []string
 	status        int
@@ -57,6 +65,7 @@ type atlassian struct {
 var (
 	issuePathRe   = regexp.MustCompile(`^/ex/jira/[^/]+/rest/api/3/issue/([^/]+)$`)
 	commentPathRe = regexp.MustCompile(`^/ex/jira/[^/]+/rest/api/3/issue/([^/]+)/comment/([0-9]+)$`)
+	searchPathRe  = regexp.MustCompile(`^/ex/jira/[^/]+/rest/api/3/project/search$`)
 )
 
 func newAtlassian(t *testing.T) *atlassian {
@@ -68,8 +77,13 @@ func newAtlassian(t *testing.T) *atlassian {
 			"ABC-9": {"10009", "ABC-9", "ABC"},
 			// ABC-5 was moved to OTHER: Jira answers with the new key.
 			"ABC-5": {"20012", "OTHER-7", "OTHER"},
+			// ABC-7 was moved to DEF (a project org/mix may write).
+			"ABC-7": {"30007", "DEF-7", "DEF"},
+			"DEF-1": {"30001", "DEF-1", "DEF"},
+			"DEF-2": {"30002", "DEF-2", "DEF"},
 		},
 		comments: map[string]string{"10001": "10001", "20002": "20000"},
+		props:    map[string]string{},
 		status:   200, body: `{"accountId":"svc","accountType":"app"}`, ctype: "application/json",
 	}
 	a.srv = httptest.NewServer(http.HandlerFunc(a.serve))
@@ -87,9 +101,16 @@ func (a *atlassian) serve(w http.ResponseWriter, r *http.Request) {
 		fmt.Fprintf(w, `{"access_token":"atlassian-token-%s-%d","token_type":"Bearer","expires_in":3600}`, b["client_id"], a.tokens[b["client_id"]])
 		return
 	}
+	// The dynamic grants fetch: paginated like jira-props find walks it.
+	if r.Method == "GET" && searchPathRe.MatchString(r.URL.Path) {
+		a.searches++
+		a.serveProjectSearch(w, r)
+		return
+	}
 	if r.Method == "GET" && r.URL.RawQuery == "fields=project" {
 		if m := issuePathRe.FindStringSubmatch(r.URL.Path); m != nil {
 			a.preflights++
+			a.preflightAuth = append(a.preflightAuth, r.Header.Get("Authorization"))
 			is, ok := a.issues[m[1]]
 			if a.preflightFail != 0 {
 				if a.retryAfter != "" {
@@ -109,6 +130,7 @@ func (a *atlassian) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	if m := commentPathRe.FindStringSubmatch(r.URL.Path); r.Method == "GET" && m != nil {
 		a.preflights++
+		a.preflightAuth = append(a.preflightAuth, r.Header.Get("Authorization"))
 		issueID, ok := a.comments[m[2]]
 		if !ok {
 			w.WriteHeader(404)
@@ -124,6 +146,41 @@ func (a *atlassian) serve(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Upstream-Secret-Header", "internal")
 	w.WriteHeader(a.status)
 	fmt.Fprint(w, a.body)
+}
+
+// serveProjectSearch answers the project search with the fake's
+// projects and grant properties, one page, honoring startAt, maxResults
+// and the properties parameter. a.mu is held.
+func (a *atlassian) serveProjectSearch(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query()
+	startAt, _ := strconv.Atoi(q.Get("startAt"))
+	maxResults, _ := strconv.Atoi(q.Get("maxResults"))
+	if maxResults <= 0 {
+		maxResults = 50
+	}
+	keys := append([]string(nil), a.projects...)
+	sort.Strings(keys)
+	end := startAt + maxResults
+	if end > len(keys) {
+		end = len(keys)
+	}
+	type rowT struct {
+		Key        string                     `json:"key"`
+		Properties map[string]json.RawMessage `json:"properties"`
+	}
+	rows := []rowT{}
+	for _, k := range keys[startAt:end] {
+		props := map[string]json.RawMessage{}
+		if raw, ok := a.props[k]; ok && q.Get("properties") != "" {
+			props[q.Get("properties")] = json.RawMessage(raw)
+		}
+		rows = append(rows, rowT{Key: k, Properties: props})
+	}
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"startAt": startAt, "maxResults": maxResults, "total": len(keys),
+		"isLast": end >= len(keys), "values": rows,
+	})
 }
 
 // calls counts every upstream request of any kind.
@@ -150,33 +207,49 @@ type env struct {
 	log *bytes.Buffer
 }
 
-func newEnv(t *testing.T) *env {
+// stack holds the pieces every env shares: the test issuer, the fake
+// Atlassian and the credential files.
+type stack struct {
+	iss *testissuer.Issuer
+	up  *atlassian
+	dir string
+}
+
+func newStack(t *testing.T) *stack {
 	t.Helper()
 	iss := testissuer.New(t)
 	up := newAtlassian(t)
-	d := t.TempDir()
+	dir := t.TempDir()
 	files := map[string]string{"rid": "read-client-id", "rsec": "read-client-secret-value", "wid": "write-client-id", "wsec": "write-client-secret-value"}
 	for name, v := range files {
-		if err := os.WriteFile(filepath.Join(d, name), []byte(v), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(v), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	cfgJSON := fmt.Sprintf(`{
+	return &stack{iss: iss, up: up, dir: dir}
+}
+
+func (s *stack) config(t *testing.T, extra string) string {
+	t.Helper()
+	return fmt.Sprintf(`{
 	  "issuer": %q, "audience": %q,
 	  "upstream_base_url": %q, "token_url": %q,
 	  "read_client_id_file": %q, "read_client_secret_file": %q,
 	  "write_client_id_file": %q, "write_client_secret_file": %q,
-	  "max_request_bytes": 4096,
-	  "grants": [
-	    {"repository":"org/ro","repository_id":"100","repository_owner_id":"900","cloudId":%q,"level":"read","projects":["ABC"]},
-	    {"repository":"org/rw","repository_id":"200","repository_owner_id":"900","cloudId":%q,"level":"write","projects":["ABC"]}
-	  ]}`, iss.URL, aud, up.srv.URL, up.srv.URL+"/oauth/token",
-		filepath.Join(d, "rid"), filepath.Join(d, "rsec"), filepath.Join(d, "wid"), filepath.Join(d, "wsec"), cloud, cloud)
+	  "max_request_bytes": 4096,%s}`, s.iss.URL, aud, s.up.srv.URL, s.up.srv.URL+"/oauth/token",
+		filepath.Join(s.dir, "rid"), filepath.Join(s.dir, "rsec"), filepath.Join(s.dir, "wid"), filepath.Join(s.dir, "wsec"), extra)
+}
+
+// newEnvWithConfig builds the whole stack around one config file. src,
+// when not nil, builds the handler's grant source from the forwarder
+// and the fake Atlassian (the dynamic mode fetches its grants there).
+func newEnvWithConfig(t *testing.T, s *stack, cfgJSON string, src func(*upstream.Forwarder, *atlassian, *audit.Logger) GrantSource) *env {
+	t.Helper()
 	cfg, err := config.Parse([]byte(cfgJSON))
 	if err != nil {
 		t.Fatal(err)
 	}
-	v, err := auth.New(context.Background(), iss.URL, aud, 30*time.Second, iss.Client())
+	v, err := auth.New(context.Background(), s.iss.URL, aud, 30*time.Second, s.iss.Client())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -186,19 +259,67 @@ func newEnv(t *testing.T) *env {
 	read := upstream.NewTokenSource("read", cfg.ReadClientIDFile, cfg.ReadClientSecretFile, cfg.TokenURL, hc, log)
 	write := upstream.NewTokenSource("write", cfg.WriteClientIDFile, cfg.WriteClientSecretFile, cfg.TokenURL, hc, log)
 	fwd := upstream.NewForwarder(cfg.UpstreamBaseURL, hc, read, write, cfg.MaxResponseBytes)
+	var gs GrantSource
+	if src != nil {
+		gs = src(fwd, s.up, log)
+	}
 	h := &Handler{Config: cfg, Verifier: v, Forwarder: fwd, Preflight: preflight.New(fwd, 60*time.Second),
-		Filters: respfilter.NewLimiter(2, time.Second), Log: log}
-	return &env{h: h, iss: iss, up: up, log: &logBuf}
+		Filters: respfilter.NewLimiter(2, time.Second), Log: log, Grants: gs}
+	return &env{h: h, iss: s.iss, up: s.up, log: &logBuf}
+}
+
+func newEnv(t *testing.T) *env {
+	t.Helper()
+	s := newStack(t)
+	grants := fmt.Sprintf(`
+	  "grants": [
+	    {"repository":"org/ro","repository_id":"100","repository_owner_id":"900","cloudId":%q,"level":"read","projects":["ABC"]},
+	    {"repository":"org/rw","repository_id":"200","repository_owner_id":"900","cloudId":%q,"level":"write","projects":["ABC"]},
+	    {"repository":"org/mix","repository_id":"300","repository_owner_id":"900","cloudId":%q,"level":"read","projects":["ABC"]},
+	    {"repository":"org/mix","repository_id":"300","repository_owner_id":"900","cloudId":%q,"level":"write","projects":["DEF"]}
+	  ]`, cloud, cloud, cloud, cloud)
+	return newEnvWithConfig(t, s, s.config(t, grants), nil)
+}
+
+// newDynamicEnv builds the stack with the grant table fetched from the
+// fake Atlassian's project properties, the way the gateway harvests
+// Jira project entity properties.
+func newDynamicEnv(t *testing.T) *env {
+	t.Helper()
+	s := newStack(t)
+	extra := fmt.Sprintf(`
+	  "cloud_id": %q,
+	  "grants_property_key": "fullsend.gateway.grant",
+	  "grants": []`, cloud)
+	return newEnvWithConfig(t, s, s.config(t, extra), func(fwd *upstream.Forwarder, up *atlassian, log *audit.Logger) GrantSource {
+		up.mu.Lock()
+		up.projects = []string{"ABC", "DEF", "OTHER"}
+		up.props = map[string]string{
+			"ABC": `{"repository":"org/dyn","repository_id":"400","repository_owner_id":"900","level":"read"}`,
+			"DEF": `{"repository":"org/dyn2","repository_id":"500","repository_owner_id":"900","level":"write"}`,
+		}
+		up.mu.Unlock()
+		mgr := grants.NewManager(grants.NewFetcher(fwd, cloud, "fullsend.gateway.grant", log), 0, log)
+		if err := mgr.Start(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+		return mgr
+	})
 }
 
 func (e *env) token(t *testing.T, repo string) string {
-	switch repo {
-	case "org/ro":
-		return e.iss.Sign(t, e.iss.Claims(aud, repo, "100", "900"))
-	case "org/rw":
-		return e.iss.Sign(t, e.iss.Claims(aud, repo, "200", "900"))
+	ids := map[string][2]string{
+		"org/ro":   {"100", "900"},
+		"org/rw":   {"200", "900"},
+		"org/mix":  {"300", "900"},
+		"org/dyn":  {"400", "900"},
+		"org/dyn2": {"500", "900"},
 	}
-	return e.iss.Sign(t, e.iss.Claims(aud, repo, "300", "900"))
+	id, ok := ids[repo]
+	if !ok {
+		id = [2]string{"999", "900"}
+	}
+	return e.iss.Sign(t, e.iss.Claims(aud, repo, id[0], id[1]))
 }
 
 func (e *env) do(t *testing.T, method, uri, token, body string, hdr map[string]string) *httptest.ResponseRecorder {
@@ -311,7 +432,6 @@ func TestForbidden(t *testing.T) {
 		{"owner id mismatch", "GET", base + "/myself", wrongIDs, "", apierr.NotGranted},
 		{"unknown cloudId", "GET", "/ex/jira/99999999-0000-0000-0000-000000000000/rest/api/3/myself", ro, "", apierr.NotGranted},
 		{"foreign issue", "GET", base + "/issue/OTHER-1", ro, "", apierr.NotGranted},
-		{"read grant write", "POST", base + "/issue/ABC-1/comment", ro, `{"body":{}}`, apierr.NotGranted},
 		{"foreign property key", "GET", base + "/issue/ABC-1/properties/fullsend.poll.org.rw.lock", ro, "", apierr.NotGranted},
 		{"lowercase issue key", "GET", base + "/issue/abc-1", ro, "", apierr.EndpointNotAllowed},
 		{"numeric issue id", "GET", base + "/issue/10001", ro, "", apierr.EndpointNotAllowed},
@@ -383,24 +503,124 @@ func TestAllowedForwarding(t *testing.T) {
 	}
 }
 
-// TestGrantLevelPicksClient checks the upstream Authorization: a read
-// grant uses the read OAuth client, a write grant the write client, for
-// pre-flights and forwarded calls alike.
-func TestGrantLevelPicksClient(t *testing.T) {
+// TestRoutePicksClient checks the upstream Authorization: a read route
+// uses the read OAuth client and a write route the write client,
+// whatever the grant's level on the project — for pre-flights and
+// forwarded calls alike.
+func TestRoutePicksClient(t *testing.T) {
 	e := newEnv(t)
-	e.do(t, "GET", base+"/issue/ABC-1/comment", e.token(t, "org/ro"), "", nil)
-	e.do(t, "GET", base+"/issue/ABC-2/comment", e.token(t, "org/rw"), "", nil)
-	if len(e.up.requests) != 2 {
+	adf := `{"body":{"type":"doc","version":1,"content":[]}}`
+	e.do(t, "GET", base+"/issue/ABC-1/comment", e.token(t, "org/ro"), "", nil)   // read route, read level
+	e.do(t, "GET", base+"/issue/ABC-2/comment", e.token(t, "org/rw"), "", nil)   // read route, write level
+	e.do(t, "POST", base+"/issue/ABC-1/comment", e.token(t, "org/rw"), adf, nil) // write route
+	if len(e.up.requests) != 3 {
 		t.Fatalf("forwarded %d", len(e.up.requests))
 	}
-	if got := e.up.requests[0].Header.Get("Authorization"); !strings.HasPrefix(got, "Bearer atlassian-token-read-client-id-") {
-		t.Errorf("read grant used %q", got)
+	for i, want := range []string{"read-client-id", "read-client-id", "write-client-id"} {
+		if got := e.up.requests[i].Header.Get("Authorization"); !strings.HasPrefix(got, "Bearer atlassian-token-"+want+"-") {
+			t.Errorf("call %d used %q, want the %s client", i, got, want)
+		}
 	}
-	if got := e.up.requests[1].Header.Get("Authorization"); !strings.HasPrefix(got, "Bearer atlassian-token-write-client-id-") {
-		t.Errorf("write grant used %q", got)
+	// The write route's pre-flight also used the write client; the read
+	// routes' the read one.
+	for i, want := range []string{"read-client-id", "read-client-id", "write-client-id"} {
+		if got := e.up.preflightAuth[i]; !strings.HasPrefix(got, "Bearer atlassian-token-"+want+"-") {
+			t.Errorf("pre-flight %d used %q, want the %s client", i, got, want)
+		}
 	}
 	if e.up.tokens["read-client-id"] != 1 || e.up.tokens["write-client-id"] != 1 {
 		t.Errorf("token requests %v", e.up.tokens)
+	}
+}
+
+// TestWriteLevelPerProject: org/mix reads ABC and writes DEF. A write
+// route needs the write level on the issue's resolved project, so a
+// moved issue is judged by where it lives now.
+func TestWriteLevelPerProject(t *testing.T) {
+	e := newEnv(t)
+	mix := e.token(t, "org/mix")
+	adf := `{"body":{"type":"doc","version":1,"content":[]}}`
+
+	// Read routes reach both projects (write implies read).
+	for _, c := range []struct{ uri, body string }{
+		{base + "/issue/ABC-1", `{"id":"10001","key":"ABC-1","fields":{}}`},
+		{base + "/issue/DEF-1", `{"id":"30001","key":"DEF-1","fields":{}}`},
+	} {
+		e.up.body = c.body
+		if w := e.do(t, "GET", c.uri, mix, "", nil); w.Code != 200 {
+			t.Fatalf("%s: status %d %s", c.uri, w.Code, w.Body)
+		}
+	}
+	// A search may name both.
+	e.up.body = `{"issues":[]}`
+	if w := e.do(t, "POST", base+"/search/jql", mix, `{"jql":"project IN (ABC, DEF)"}`, nil); w.Code != 200 {
+		t.Fatalf("search: %d %s", w.Code, w.Body)
+	}
+	// Write routes reach DEF only.
+	e.up.status, e.up.body = 201, `{"id":"1"}`
+	if w := e.do(t, "POST", base+"/issue/DEF-1/comment", mix, adf, nil); w.Code != 201 {
+		t.Fatalf("comment on DEF: %d %s", w.Code, w.Body)
+	}
+	forwarded := e.up.forwarded()
+	preflights := e.up.preflights
+	for _, c := range []struct{ method, uri, body string }{
+		{"POST", base + "/issue/ABC-1/comment", adf},
+		{"POST", base + "/issue/ABC-1/transitions", `{"transition":{"id":"31"}}`},
+		{"PUT", base + "/issue/ABC-1/properties/fullsend.poll.org.mix.lock", `"x"`},
+		{"PUT", base + "/issue/ABC-1", `{"update":{"labels":[{"add":"x"}]}}`},
+		{"POST", base + "/issue", `{"fields":{"project":{"key":"ABC"},"summary":"s"}}`},
+		{"POST", base + "/issueLink", `{"type":{"name":"Blocks"},"inwardIssue":{"key":"ABC-1"},"outwardIssue":{"key":"DEF-1"}}`},
+	} {
+		wantError(t, c.method+" "+c.uri, e.do(t, c.method, c.uri, mix, c.body, nil), apierr.NotGranted)
+	}
+	// The create in ABC is refused by the policy (it names its project
+	// in the body, so no pre-flight); the other five routes each spent
+	// one pre-flight learning the project, and nothing was forwarded.
+	if got := e.up.forwarded(); got != forwarded {
+		t.Fatalf("%d calls forwarded after refusals", got-forwarded)
+	}
+	if got := e.up.preflights; got != preflights+5 {
+		t.Fatalf("pre-flights = %d, want %d", got, preflights+5)
+	}
+	// ABC-7 was moved to DEF: Jira answers its old key with the new one,
+	// so the pre-flight refuses the call for every caller, whatever
+	// either project's level (see TestMovedIssueOldKeyIsConfined).
+	wantError(t, "moved issue", e.do(t, "POST", base+"/issue/ABC-7/comment", mix, adf, nil), apierr.NotGranted)
+}
+
+// TestDynamicGrantsSource: the handler authorizes against a table
+// fetched from the fake Atlassian's project properties.
+func TestDynamicGrantsSource(t *testing.T) {
+	e := newDynamicEnv(t)
+	e.up.body = `{"id":"10001","key":"ABC-1","fields":{}}`
+	if w := e.do(t, "GET", base+"/issue/ABC-1", e.token(t, "org/dyn"), "", nil); w.Code != 200 {
+		t.Fatalf("org/dyn on ABC: %d %s", w.Code, w.Body)
+	}
+	if w := e.do(t, "GET", base+"/myself", e.token(t, "org/dyn2"), "", nil); w.Code != 200 {
+		t.Fatalf("org/dyn2: %d %s", w.Code, w.Body)
+	}
+	wantError(t, "project without a grant for the repo", e.do(t, "GET", base+"/issue/DEF-1", e.token(t, "org/dyn"), "", nil), apierr.NotGranted)
+	wantError(t, "read level on a write route", e.do(t, "POST", base+"/issue/ABC-1/comment", e.token(t, "org/dyn"), `{"body":{}}`, nil), apierr.NotGranted)
+	wantError(t, "repository with no property", e.do(t, "GET", base+"/myself", e.token(t, "org/none"), "", nil), apierr.NotGranted)
+	// The startup fetch walked the search once; the lookup misses above
+	// did not trigger another one (the miss window is 30 s).
+	if e.up.searches != 1 {
+		t.Fatalf("project searches = %d, want 1", e.up.searches)
+	}
+	// The grants_fetch log line carries the counts, never a property
+	// value (the request lines name repositories by design; the fetch
+	// line must not).
+	var fetchLine string
+	for _, l := range strings.Split(strings.TrimSpace(e.log.String()), "\n") {
+		if strings.Contains(l, `"message":"grants_fetch"`) {
+			fetchLine = l
+		}
+	}
+	if fetchLine == "" || strings.Contains(fetchLine, "org/dyn") || strings.Contains(fetchLine, `"400"`) {
+		t.Fatalf("grants_fetch log: %q", fetchLine)
+	}
+	if !strings.Contains(fetchLine, `"trigger":"startup"`) || !strings.Contains(fetchLine, `"grants":2`) {
+		t.Fatalf("grants_fetch log: %q", fetchLine)
 	}
 }
 

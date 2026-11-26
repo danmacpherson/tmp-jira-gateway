@@ -34,6 +34,7 @@ const (
 	reasonBodyRead        = "request body unreadable"
 	reasonPreflightIssue  = "pre-flight: issue not confirmed in grant"
 	reasonPreflightComent = "pre-flight: comment not on the issue"
+	reasonLevelProject    = "write level required for the issue's project"
 	reasonUpstream        = "upstream"
 	reasonFilterBusy      = "response filter busy"
 	reasonIssueKeyChanged = "returned issue key differs from the requested key"
@@ -44,6 +45,12 @@ type Verifier interface {
 	Verify(ctx context.Context, raw string) (*auth.Claims, error)
 }
 
+// GrantSource looks up the caller's grant: the static table in
+// *config.Config, or the dynamic one in *grants.Manager.
+type GrantSource interface {
+	Lookup(repository string) *config.Grant
+}
+
 // Handler serves the gateway.
 type Handler struct {
 	Config    *config.Config
@@ -52,7 +59,10 @@ type Handler struct {
 	Preflight *preflight.Resolver
 	Filters   *respfilter.Limiter
 	Log       *audit.Logger
-	Now       func() time.Time
+	// Grants looks up the caller's grant; nil means the static table in
+	// Config (enough for tests and local runs).
+	Grants GrantSource
+	Now    func() time.Time
 }
 
 func (h *Handler) now() time.Time {
@@ -91,7 +101,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	rec.Repository, rec.RunID = claims.Repository, safeRunID(claims.RunID)
 
-	g := h.Config.Lookup(claims.Repository)
+	grants := h.Grants
+	if grants == nil {
+		grants = h.Config
+	}
+	g := grants.Lookup(claims.Repository)
 	if g == nil || g.RepositoryID != claims.RepositoryID || g.RepositoryOwnerID != claims.RepositoryOwnerID {
 		fail(apierr.NotGranted, reasonNoGrant)
 		return
@@ -120,7 +134,10 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Pre-flight every issue key (write routes skip the cache), then the
 	// comment if the call edits or deletes one. A refusal looks like any
 	// other grant refusal; a transient failure is a 502 and the call is
-	// not forwarded either way.
+	// not forwarded either way. Write routes also need the write level
+	// on the issue's resolved project: a repository may read one project
+	// and write another, and a moved issue is judged by where it lives
+	// now.
 	ids := map[string]string{}
 	preflightFailed := func(res preflight.Result, reason string) bool {
 		switch res.Outcome {
@@ -139,9 +156,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 	for _, key := range dec.IssueKeys {
-		res := h.Preflight.Issue(r.Context(), g, key, !dec.Write)
+		res := h.Preflight.Issue(r.Context(), g, key, dec.Write)
 		rec.PreflightCalls += res.Calls
 		if preflightFailed(res, reasonPreflightIssue) {
+			return
+		}
+		if dec.Write && !g.CanWrite(res.Project) {
+			fail(apierr.NotGranted, reasonLevelProject)
 			return
 		}
 		ids[key] = res.IssueID
@@ -158,7 +179,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if len(body) > 0 {
 		fwdBody = body
 	}
-	res, err := h.Forwarder.Do(r.Context(), g.CanWrite(), r.Method, dec.UpstreamPath, dec.RawQuery, fwdBody)
+	res, err := h.Forwarder.Do(r.Context(), dec.Write, r.Method, dec.UpstreamPath, dec.RawQuery, fwdBody)
 	rec.Decision = "allow"
 	if err != nil {
 		switch {

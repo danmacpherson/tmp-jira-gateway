@@ -119,6 +119,32 @@ func (l *Logger) Event(severity, message, detail string) {
 	l.write(eventLine{Severity: severity, Message: message, Time: l.ts(), Instance: l.instance, Detail: detail})
 }
 
+type grantsLine struct {
+	Severity string `json:"severity"`
+	Message  string `json:"message"`
+	Time     string `json:"time"`
+	Instance string `json:"instance"`
+	Trigger  string `json:"trigger"` // startup, refresh or miss
+	Outcome  string `json:"outcome"` // ok, auth, unavailable or bad_response
+	Projects int    `json:"projects"`
+	Grants   int    `json:"grants"`
+	Skipped  int    `json:"skipped"`
+}
+
+// GrantsFetch logs one dynamic grant fetch: what started it (startup,
+// refresh, miss), the outcome, and the counts — how many projects the
+// search listed, how many grants the table holds, and how many project
+// properties were skipped as malformed or conflicting. No property
+// value is ever logged.
+func (l *Logger) GrantsFetch(trigger, outcome string, projects, grants, skipped int) {
+	sev := "INFO"
+	if outcome != "ok" {
+		sev = "WARNING"
+	}
+	l.write(grantsLine{Severity: sev, Message: "grants_fetch", Time: l.ts(), Instance: l.instance,
+		Trigger: trigger, Outcome: outcome, Projects: projects, Grants: grants, Skipped: skipped})
+}
+
 func (l *Logger) ts() string { return l.now().UTC().Format(time.RFC3339Nano) }
 
 func (l *Logger) write(v any) {

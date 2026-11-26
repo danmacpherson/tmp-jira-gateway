@@ -64,9 +64,12 @@ func TestIssue(t *testing.T) {
 		"timeout":             {s: stub{err: context.DeadlineExceeded}, want: Transient},
 	} {
 		s := c.s
-		res := New(&s, time.Minute).Issue(context.Background(), abc, "ABC-1", true)
+		res := New(&s, time.Minute).Issue(context.Background(), abc, "ABC-1", false)
 		if res.Outcome != c.want || res.Calls != 1 || res.RetryAfter != c.retry {
 			t.Errorf("%s: %+v, want outcome %d retry %q", name, res, c.want, c.retry)
+		}
+		if res.Outcome == OK && res.Project != "ABC" {
+			t.Errorf("%s: resolved project %q", name, res.Project)
 		}
 	}
 }
@@ -77,22 +80,22 @@ func TestCacheHoldsOnlyTheFact(t *testing.T) {
 	r := New(s, time.Minute)
 	now := time.Unix(1_800_000_000, 0)
 	r.now = func() time.Time { return now }
-	if res := r.Issue(context.Background(), abc, "ABC-1", true); res.Outcome != OK {
+	if res := r.Issue(context.Background(), abc, "ABC-1", false); res.Outcome != OK {
 		t.Fatal("first lookup refused")
 	}
 	// A hit is re-checked against the caller's grant.
-	if res := r.Issue(context.Background(), def, "ABC-1", true); res.Outcome != Denied || res.Calls != 0 {
+	if res := r.Issue(context.Background(), def, "ABC-1", false); res.Outcome != Denied || res.Calls != 0 {
 		t.Fatalf("other grant on a cached key: %+v", res)
 	}
-	if res := r.Issue(context.Background(), abc, "ABC-1", true); res.Outcome != OK || res.Calls != 0 {
+	if res := r.Issue(context.Background(), abc, "ABC-1", false); res.Outcome != OK || res.Calls != 0 || res.Project != "ABC" {
 		t.Fatalf("cache hit: %+v", res)
 	}
 	// Write routes never use the cache.
-	if res := r.Issue(context.Background(), abc, "ABC-1", false); res.Outcome != OK || res.Calls != 1 {
+	if res := r.Issue(context.Background(), abc, "ABC-1", true); res.Outcome != OK || res.Calls != 1 {
 		t.Fatalf("write route used the cache: %+v", res)
 	}
 	now = now.Add(61 * time.Second)
-	if res := r.Issue(context.Background(), abc, "ABC-1", true); res.Calls != 1 {
+	if res := r.Issue(context.Background(), abc, "ABC-1", false); res.Calls != 1 {
 		t.Fatalf("expired entry reused")
 	}
 }
@@ -101,13 +104,13 @@ func TestRefusalsNotCached(t *testing.T) {
 	abc, _ := grants(t)
 	s := &stub{err: context.DeadlineExceeded}
 	r := New(s, time.Minute)
-	r.Issue(context.Background(), abc, "ABC-1", true)
+	r.Issue(context.Background(), abc, "ABC-1", false)
 	s.err, s.status, s.body = nil, 200, `{"id":"10001","key":"OTHER-1","fields":{"project":{"key":"OTHER"}}}`
-	r.Issue(context.Background(), abc, "ABC-1", true)
+	r.Issue(context.Background(), abc, "ABC-1", false)
 	s.status = 429
-	r.Issue(context.Background(), abc, "ABC-1", true)
+	r.Issue(context.Background(), abc, "ABC-1", false)
 	s.status, s.body = 200, `{"id":"10001","key":"ABC-1","fields":{"project":{"key":"ABC"}}}`
-	if res := r.Issue(context.Background(), abc, "ABC-1", true); res.Outcome != OK || res.Calls != 1 {
+	if res := r.Issue(context.Background(), abc, "ABC-1", false); res.Outcome != OK || res.Calls != 1 {
 		t.Fatalf("a refusal was cached: %+v", res)
 	}
 	if len(r.cache) != 1 {

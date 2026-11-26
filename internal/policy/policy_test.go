@@ -140,9 +140,10 @@ func TestReadGrant(t *testing.T) {
 		{"comment property PUT", "PUT", base + "/comment/10001/properties/k", `{}`, ReasonCommentProperty},
 		{"comment property DELETE", "DELETE", base + "/comment/10001/properties/k", "", ReasonCommentProperty},
 
-		{"write on read grant: comment", "POST", base + "/issue/ABC-1/comment", `{"body":{}}`, ReasonLevel},
-		{"write on read grant: edit comment", "PUT", base + "/issue/ABC-1/comment/10001", `{"body":{}}`, ReasonLevel},
-		{"write on read grant: property", "PUT", base + "/issue/ABC-1/properties/k", `"x"`, ReasonLevel},
+		// Write routes naming an issue key are allowed by the policy
+		// layer and confined after the pre-flight resolves the issue's
+		// project (see the server tests); a create names its project in
+		// the body, so its level is checked here.
 		{"write on read grant: create", "POST", base + "/issue", `{"fields":{"project":{"key":"ABC"}}}`, ReasonLevel},
 	})
 }
@@ -199,6 +200,66 @@ func TestWriteGrant(t *testing.T) {
 		{"link with comment", "POST", base + "/issueLink", `{"type":{"name":"Blocks"},"inwardIssue":{"key":"ABC-1"},"outwardIssue":{"key":"ABC-2"},"comment":{}}`, ReasonBody},
 		{"comment property still denied", "PUT", base + "/comment/10001/properties/k", `{}`, ReasonCommentProperty},
 	})
+}
+
+// TestMixedLevelGrant: one repository may read ABC and write DEF. The
+// policy layer allows read routes on both and checks a create's project
+// level; write routes naming an issue key are level-checked by the
+// server after the pre-flight.
+func TestMixedLevelGrant(t *testing.T) {
+	cfg, err := config.Parse([]byte(fmt.Sprintf(`{
+	  "audience": "fullsend-jira-gateway-dev",
+	  "read_client_id_file": "/x", "read_client_secret_file": "/y",
+	  "write_client_id_file": "/x", "write_client_secret_file": "/y",
+	  "grants": [
+	    {"repository":"org/mix","repository_id":"3","repository_owner_id":"9","cloudId":%q,"level":"read","projects":["ABC"]},
+	    {"repository":"org/mix","repository_id":"3","repository_owner_id":"9","cloudId":%q,"level":"write","projects":["DEF"]}
+	  ]}`, cloud, cloud)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := len(cfg.Grants); n != 1 {
+		t.Fatalf("entries for one repository were not merged: %d grants", n)
+	}
+	mix := cfg.Lookup("org/mix")
+	if mix == nil || !mix.HasProject("ABC") || !mix.HasProject("DEF") || !mix.CanWrite("DEF") || mix.CanWrite("ABC") {
+		t.Fatalf("grant = %+v", mix)
+	}
+	run(t, mix, []tc{
+		{"read ABC", "GET", base + "/issue/ABC-1", "", ""},
+		{"read DEF", "GET", base + "/issue/DEF-2", "", ""},
+		{"comment on DEF", "POST", base + "/issue/DEF-2/comment", `{"body":{}}`, ""},
+		{"comment on ABC", "POST", base + "/issue/ABC-1/comment", `{"body":{}}`, ""},
+		{"search both", "POST", base + "/search/jql", `{"jql":"project IN (ABC, DEF)"}`, ""},
+		{"create in DEF", "POST", base + "/issue", `{"fields":{"project":{"key":"DEF"},"summary":"s"}}`, ""},
+		{"create in ABC", "POST", base + "/issue", `{"fields":{"project":{"key":"ABC"},"summary":"s"}}`, ReasonLevel},
+		{"create in OTHER", "POST", base + "/issue", `{"fields":{"project":{"key":"OTHER"},"summary":"s"}}`, ReasonProject},
+	})
+}
+
+// TestConflictingGrantEntries: entries for one repository that disagree
+// about its ids, or that grant one project at two levels, are refused.
+func TestConflictingGrantEntries(t *testing.T) {
+	base := `{
+	  "audience": "a", "read_client_id_file": "/x", "read_client_secret_file": "/y",
+	  "grants": [%s]}`
+	cases := map[string]string{
+		"ids differ": `{"repository":"o/r","repository_id":"1","repository_owner_id":"9","cloudId":"c1","level":"read","projects":["ABC"]},
+	  {"repository":"o/r","repository_id":"2","repository_owner_id":"9","cloudId":"c1","level":"read","projects":["DEF"]}`,
+		"owner differs": `{"repository":"o/r","repository_id":"1","repository_owner_id":"9","cloudId":"c1","level":"read","projects":["ABC"]},
+	  {"repository":"o/r","repository_id":"1","repository_owner_id":"8","cloudId":"c1","level":"read","projects":["DEF"]}`,
+		"cloud differs": `{"repository":"o/r","repository_id":"1","repository_owner_id":"9","cloudId":"c1","level":"read","projects":["ABC"]},
+	  {"repository":"o/r","repository_id":"1","repository_owner_id":"9","cloudId":"c2","level":"read","projects":["DEF"]}`,
+		"level conflict": `{"repository":"o/r","repository_id":"1","repository_owner_id":"9","cloudId":"c1","level":"read","projects":["ABC"]},
+	  {"repository":"o/r","repository_id":"1","repository_owner_id":"9","cloudId":"c1","level":"write","projects":["ABC"]}`,
+		"id shared": `{"repository":"o/r","repository_id":"1","repository_owner_id":"9","cloudId":"c1","level":"read","projects":["ABC"]},
+	  {"repository":"o/s","repository_id":"1","repository_owner_id":"9","cloudId":"c1","level":"read","projects":["DEF"]}`,
+	}
+	for name, grants := range cases {
+		if _, err := config.Parse([]byte(fmt.Sprintf(base, grants))); err == nil {
+			t.Errorf("%s: accepted", name)
+		}
+	}
 }
 
 func TestUpstreamPathIsReencoded(t *testing.T) {

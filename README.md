@@ -10,6 +10,11 @@ every issue key still names an issue inside the grant, and forwards the call to
 `https://api.atlassian.com/ex/jira/{cloudId}/rest/api/3/...` with an OAuth `client_credentials`
 token that only the gateway holds. The caller's token never goes upstream.
 
+Grants live in a Jira **project entity property** (one property per project, set with the
+`jira-props` tool or any REST client): the gateway fetches them at startup and refreshes them,
+so a project admin grants a repository access to their own project without touching the
+gateway's deploy. A static grants file in the config is the alternative, and the test fixture.
+
 fullsend points its Jira API URL at the gateway and keeps the same path layout as Atlassian's
 API gateway, so the client needs no other change.
 
@@ -23,6 +28,7 @@ Prerequisites: Go 1.26. Python 3 for the deploy renderer tests.
    $ go test -race ./...
    ok  	github.com/waynesun09/tmp-jira-gateway/internal/auth	2.886s
    ok  	github.com/waynesun09/tmp-jira-gateway/internal/config	3.198s
+   ok  	github.com/waynesun09/tmp-jira-gateway/internal/grants	1.856s
    ok  	github.com/waynesun09/tmp-jira-gateway/internal/jql	1.856s
    ok  	github.com/waynesun09/tmp-jira-gateway/internal/policy	2.095s
    ok  	github.com/waynesun09/tmp-jira-gateway/internal/preflight	1.668s
@@ -31,7 +37,7 @@ Prerequisites: Go 1.26. Python 3 for the deploy renderer tests.
    ok  	github.com/waynesun09/tmp-jira-gateway/internal/strictjson	2.298s
    ok  	github.com/waynesun09/tmp-jira-gateway/internal/upstream	2.789s
    $ python3 -m unittest discover -s deploy
-   Ran 14 tests in 1.938s
+   Ran 21 tests in 1.938s
    OK
    ```
 
@@ -89,13 +95,16 @@ secret or touching the network.
 | `clock_skew_seconds` | 30 (max 120) | Allowed skew on `exp` and `nbf` |
 | `upstream_base_url` | `https://api.atlassian.com` | Where allowed calls go |
 | `token_url` | `https://auth.atlassian.com/oauth/token` | OAuth `client_credentials` endpoint (JSON request body) |
-| `read_client_id_file`, `read_client_secret_file` | required with a read grant | Files holding the read OAuth client |
-| `write_client_id_file`, `write_client_secret_file` | required with a write grant | Files holding the write OAuth client |
+| `read_client_id_file`, `read_client_secret_file` | required | Files holding the read OAuth client (every read route and the dynamic grant fetch) |
+| `write_client_id_file`, `write_client_secret_file` | required with a writable project | Files holding the write OAuth client (write routes, pre-flights included) |
 | `max_request_bytes` | 1 MiB | Larger request bodies get 413 |
 | `max_response_bytes` | 3 MiB | Larger upstream bodies get 502; see [Memory](#memory) |
 | `preflight_cache_seconds` | 60 (0 disables, max 300) | How long a confirmed issue lookup is reused by read routes; see [Pre-flight](#pre-flight-cache-and-strip) |
 | `filter_slots` | 2 (max 16) | How many responses are filtered at once; a caller waits up to 5 s for a slot, then gets 503 |
-| `grants` | required | See below |
+| `cloud_id` | required with `grants_property_key` | The Jira site the dynamic grant fetch walks |
+| `grants_property_key` | unset | When set, grants are fetched from this Jira project entity property (see [Grants](#grants)); a static `grants` array is then refused |
+| `grants_refresh_seconds` | 300 (0 or 60–3600) | How often the dynamic table is refreshed, and the shortest window for a fetch a lookup miss triggers; 0 means the startup fetch only |
+| `grants` | required without `grants_property_key` | The static grant table; see below |
 
 The client id and secret come only from files (Secret Manager mounts), never from flags, the
 environment or the config. They are read on every token fetch, so a rotated mount is picked up,
@@ -103,21 +112,87 @@ and are never logged.
 
 ### Grants
 
+A grant says which repository may reach which projects at which level. The level is **per
+project**: a repository may read one project and write another. Every allowed call is checked
+against the level of the project it touches — the project an issue key resolves to (the
+pre-flight decides), the project a create names in its body, or the projects a JQL query names.
+
 | Field | Rule |
 |---|---|
 | `repository` | `owner/name`; must equal the token's `repository` |
 | `repository_id`, `repository_owner_id` | Digit strings; must equal the token's claims |
 | `cloudId` | The Jira site's cloud id; must equal the `{cloudId}` in the request path |
-| `level` | `read` or `write`. A write grant may make every allowed call; a read grant only the read ones. The level also picks the OAuth client (read or write) for every upstream call, pre-flights included |
+| `level` | `read` or `write`, applied to each of the entry's projects |
 | `projects` | Project keys (`^[A-Z][A-Z0-9_]+$`), compared case-sensitively |
 
-The fullsend poller needs a write grant (it writes its lock and checkpoint issue properties), and
-every project in the repository's allowed targets must be in its grant.
+The fullsend poller needs the write level on every project in the repository's allowed targets
+(it writes its lock and checkpoint issue properties).
+
+**Dynamic grants (a Jira project property).** Set `grants_property_key` (the deploy default is
+`fullsend.gateway.grant`) and the gateway builds the table from the site's project entity
+properties: every project that carries the property grants **its carrying project** — never
+another one — to the repository the property names, at the level it names. Set one with
+jira-props:
+
+```console
+$ jira-props set AISDLC fullsend.gateway.grant --value '{
+  "repository": "fullsend-ai/fullsend",
+  "repository_id": "1176916808",
+  "repository_owner_id": "271249281",
+  "level": "read"
+}'
+```
+
+The value must hold exactly those four keys, strictly parsed (duplicate keys, also ones that
+differ only in ASCII case, are refused). Several projects may grant the same repository: the
+entries merge, per project and level. A project whose property is malformed, or that conflicts
+with another project's grant for the same repository (different ids), is skipped with a
+`grants_skip` warning — one project's misconfiguration denies only that project — and the rest
+of the table is still served.
+
+The fetch walks `GET /rest/api/3/project/search?properties={key}` (one request per 100
+projects) with the **read OAuth client**: the projects that client can browse are exactly the
+projects whose properties can be harvested, so adding the service user to a project (the
+external tooling's job) is what makes it grantable. Reading the property needs the *Browse
+Projects* permission; setting it needs *Administer Projects*.
+
+- **Startup is fail closed**: if the first fetch fails the process exits, exactly as it does
+  when OIDC discovery fails. A later refresh failure keeps the last good table and logs
+  `grants_fetch` with a warning.
+- **Refresh**: every `grants_refresh_seconds` (default 300), and on a lookup miss at most once
+  per 30 s — concurrent misses share one fetch, no lock is held during it, and the window opens
+  when an attempt completes (the JWKS refetch discipline). A miss waits at most 2 s for a fetch
+  already running, so a freshly granted repository works on its first or second call.
+- **Ids are self-enforcing**: the caller's token must match `repository`, `repository_id` *and*
+  `repository_owner_id`, so a property with wrong ids is a dead grant, never a wider one. The
+  deploy-time `--verify-ids` GitHub check is only for hand-written static files.
+
+**Static grants (the config file).** The `grants` array is the alternative (and the local test
+fixture). Several entries for one repository are merged — per project and level — so the same
+read-ABC/write-DEF shape can be written by hand; entries that disagree about a repository's ids
+or cloud id, that share a `repository_id`, or that grant one project at two levels, are refused
+at load. A static array and `grants_property_key` are mutually exclusive.
+
+```json
+{
+  "grants": [
+    {"repository": "example-org/example-repo", "repository_id": "100000001", "repository_owner_id": "200000002",
+     "cloudId": "00000000-0000-0000-0000-000000000000", "level": "read", "projects": ["ABC"]},
+    {"repository": "example-org/example-repo", "repository_id": "100000001", "repository_owner_id": "200000002",
+     "cloudId": "00000000-0000-0000-0000-000000000000", "level": "write", "projects": ["DEF"]}
+  ]
+}
+```
 
 ## What the gateway allows
 
 Paths are relative to `/ex/jira/{cloudId}/rest/api/3`. Everything else gets 403. "Pre-flight"
-means the issue key is confirmed upstream first ([below](#pre-flight-cache-and-strip)).
+means the issue key is confirmed upstream first ([below](#pre-flight-cache-and-strip)). The
+Level column is the level the **project the call touches** must be granted at: write routes
+need the write level on the issue's resolved project (or, for a create, on the project named
+in the body); read routes accept either level, because the write level includes the read one.
+Read routes use the read OAuth client and write routes the write one,
+pre-flights included, whatever the project's level.
 
 | Call | Level | Checks | Query parameters accepted |
 |---|---|---|---|
@@ -138,8 +213,8 @@ means the issue key is confirmed upstream first ([below](#pre-flight-cache-and-s
 | `PUT /issue/{key}/properties/{k}` | write | pre-flight; `{k}` is a poller key; body any strict-JSON value up to 32 KiB | none |
 | `DELETE /issue/{key}/properties/{k}` | write | pre-flight; `{k}` is the poller's `.lock` key | none |
 | `PUT /issue/{key}` | write | pre-flight; body exactly `{"update":{"labels":[{"add":"x"} or {"remove":"x"}, ...]}}` | none |
-| `POST /issue` | write | `fields.project.key` in grant; `fields.parent.key` (if present) in grant and pre-flighted; `fields` keys `project`, `issuetype`, `summary`, `parent`, `description` only | none |
-| `POST /issueLink` | write | both issue keys in grant and pre-flighted; body exactly `type`, `inwardIssue`, `outwardIssue` | none |
+| `POST /issue` | write | `fields.project.key` granted at write level; `fields.parent.key` (if present) granted and pre-flighted (write level on its resolved project — a subtask edits the parent); `fields` keys `project`, `issuetype`, `summary`, `parent`, `description` only | none |
+| `POST /issueLink` | write | both issue keys in grant and pre-flighted, write level on both resolved projects; body exactly `type`, `inwardIssue`, `outwardIssue` | none |
 | `/comment/{id}/properties/{k}`, any method | denied | always refused | |
 
 **Query parameters are coupled to core.** The table lists every parameter the gateway accepts.
@@ -251,10 +326,13 @@ wider than this grammar must simplify it, or keep static Jira credentials.
 moves to project `OTHER`, `GET /issue/ABC-5` returns the moved issue under its new key, with no
 redirect. So before forwarding any call on an issue key (every `/issue/{key}...` route, both
 `issueLink` keys and `POST /issue`'s `parent.key`), the gateway calls
-`GET /issue/{key}?fields=project` with the grant level's own OAuth client and requires:
+`GET /issue/{key}?fields=project` — with the write client on write routes and the read client
+on read ones — and requires:
 
 - status 200, and the returned `key` equal to the requested key exactly;
-- `fields.project.key` in the grant.
+- `fields.project.key` granted to the caller, at the write level when the route is a write
+  one (a repository may read one project and write another, so the level is checked on the
+  project the key resolves to, not on the grant as a whole).
 
 The call is then forwarded with the requested key. For `PUT` and `DELETE` on
 `/issue/{key}/comment/{id}`, the gateway also reads `GET /issue/{key}/comment/{id}` and requires
@@ -330,7 +408,7 @@ None carries request or upstream text.
 | Path `{cloudId}` differs from the grant | 403 | `not_granted` |
 | Issue or project key outside the grant | 403 | `not_granted` |
 | In-grammar JQL naming a project outside the grant | 403 | `not_granted` |
-| A write method on a read grant | 403 | `not_granted` |
+| A write call on a project granted read only (including a create whose project in the body is read only) | 403 | `not_granted` |
 | Moved issue (pre-flight found another key or project), pre-flight 404 or 403 | 403 | `not_granted` |
 | `GET /issue/{key}` answered with a different `key` | 403 | `not_granted` |
 | Comment id used through another issue's path | 403 | `not_granted` |
@@ -363,11 +441,15 @@ One JSON line per event on stdout (Cloud Logging reads `severity`). Each process
 {"severity":"INFO","message":"request","time":"...","instance":"a60f03cdbb6e6427","repository":"example-org/example-repo","run_id":"1234567890","method":"GET","path":"/ex/jira/{cloudId}/rest/api/3/issue/{key}","decision":"allow","preflight_calls":1,"upstream_status":200,"status":200,"latency_ms":143}
 {"severity":"WARNING","message":"request","time":"...","instance":"a60f03cdbb6e6427","repository":"example-org/example-repo","run_id":"1234567890","method":"POST","path":"/ex/jira/{cloudId}/rest/api/3/search/jql","decision":"deny","reason":"jql outside the accepted grammar","code":"jql_grammar","preflight_calls":0,"status":403,"latency_ms":0,"jql_sha256":"..."}
 {"severity":"INFO","message":"token_fetch","time":"...","instance":"a60f03cdbb6e6427","client":"read","outcome":"ok","token_endpoint_status":200}
+{"severity":"INFO","message":"grants_fetch","time":"...","instance":"a60f03cdbb6e6427","trigger":"startup","outcome":"ok","projects":12,"grants":3,"skipped":0}
 ```
 
 `path` is the route template, never the raw path. `reason` is an internal fixed reason (finer
-than `code`). The log types have no field for tokens, client values, bodies or JQL text; a search
-logs only the SHA-256 of its JQL.
+than `code`). The log types have no field for tokens, client values, bodies, JQL text or
+property values; a search logs only the SHA-256 of its JQL, and a dynamic grant fetch logs only
+what started it (`trigger`: startup, refresh or miss), the outcome and the counts. A project
+whose property was skipped is named in a `grants_skip` event, with the reason and never the
+property value.
 
 ## Deploy (Cloud Run, dev)
 
@@ -380,21 +462,25 @@ Prerequisites:
 - The four OAuth client values in Secret Manager as `fullsend-jira-gateway-dev-read-client-id`,
   `-read-client-secret`, `-write-client-id` and `-write-client-secret` (created by whoever owns
   the service account; the script never reads them).
-- `deploy/grants.json`, the real grant table (git-ignored). Start from
-  `deploy/grants.example.json`; `python3 deploy/render.py --verify-ids` checks the ids against
-  GitHub.
+- The **service user added to every granted project** (by whoever owns the Jira site, with the
+  external tooling): the read OAuth client browses exactly the projects it is in, and those are
+  the projects whose grant properties can be harvested.
+- Each granted project's entity property set with jira-props (see [Grants](#grants)); with the
+  default `GRANTS_PROPERTY_KEY` the static grants file is not read at all.
+- `deploy/gateway.local.env` (git-ignored): your GCP project id as `P=<your-project-id>`, and
+  your site's cloud id as `CLOUD_ID=<cloud-id>` (the one in `gateway.env` is a placeholder).
 - `gcloud`, `podman`, `curl`, `jq`, `python3`, `go`.
 
-Settings are in `deploy/gateway.env`. Its project id, `example-dev-project`, is a placeholder:
-put your own in `deploy/gateway.local.env` as one line, `P=<your-project-id>`. That file is
-git-ignored. `render.py` refuses a project id without `dev` as one of its hyphen-separated
-parts or with a `prod` part, `MIN_INSTANCES` above `MAX_INSTANCES`, and a memory size that
-does not fit the [memory budget](#memory). The deploy step sets `GOMEMLIMIT` (80% of `MEMORY`,
-409MiB by default).
+Settings are in `deploy/gateway.env`, among them `CLOUD_ID`, `GRANTS_PROPERTY_KEY` (empty
+means: render the static `--grants file` instead of dynamic grants) and
+`GRANTS_REFRESH_SECONDS`. `render.py` refuses a project id without `dev` as one of its
+hyphen-separated parts or with a `prod` part, `MIN_INSTANCES` above `MAX_INSTANCES`, a memory
+size that does not fit the [memory budget](#memory), and the dynamic keys in inconsistent
+combinations. The deploy step sets `GOMEMLIMIT` (80% of `MEMORY`, 409MiB by default).
 
 | Step | What it does |
 |---|---|
-| `check` | Renders `deploy/out/config.json` and runs `jira-gateway -check` on it (local, always runs) |
+| `check` | Renders `deploy/out/config.json` (dynamic keys from `gateway.env`; with `GRANTS_PROPERTY_KEY` empty, from the `--grants` file instead) and runs `jira-gateway -check` on it (local, always runs; validates the dynamic settings without fetching anything) |
 | `inventory` | Read-only: describes the service, service account, secrets and image repository |
 | `image` | Creates the Artifact Registry repo (label `purpose=fullsend-jira-gateway-dev`), builds the Containerfile for linux/amd64, pushes it, records the digest |
 | `sa` | Creates the runtime service account (description `purpose=fullsend-jira-gateway-dev`; service accounts have no labels) |
@@ -416,11 +502,20 @@ Not run with `--execute`: no GCP resource has been created by this repository.
 
 ## Known limits
 
+- **Project admins mint grants.** With dynamic grants, anyone who can *Administer Projects* on a
+  project in the site can grant a repository access to that project by setting its property.
+  That is the design (the property only ever names the repository, never another project, and
+  the caller still needs a matching GitHub OIDC token), and the service account's project access
+  remains the backstop: one service user covers the union of all grants, so give it only the
+  projects that should be reachable. The fetch sees only what its read client can browse, so
+  removing the user from a project makes it ungrantable.
+- **Grant changes lag at most a refresh.** A new property is picked up within
+  `grants_refresh_seconds` (or 30 s after a lookup miss triggers a fetch); a removed property
+  within the same window. Until then the last good table is served.
 - **Free text and custom fields pass through.** Comment bodies, descriptions, summaries, label
   values and custom field values in allowed calls and responses are not inspected. They can name
   or quote issues in other projects. What limits that is the service account's own Jira project
-  access, and one service account covers the union of all grants. Give it access only to granted
-  projects, with separate read and write OAuth clients.
+  access. Give it access only to granted projects, with separate read and write OAuth clients.
 - **Query parameters are coupled to core** (see the allowlist table): a new parameter gets 403
   until the gateway allows it.
 - **Project-key aliases.** A project clause value and `/project/{key}/role` compare the key as
@@ -439,6 +534,23 @@ Not run with `--execute`: no GCP resource has been created by this repository.
 
 ## Decisions
 
+- **Grants are fetched at runtime, from project properties.** The alternative — harvesting them
+  at deploy time into the config secret — keeps the gateway simpler but means a Jira-side grant
+  change needs a deploy, and the fetch is small (one request per 100 projects). Fail-closed at
+  startup, last-good on refresh, and the JWKS refetch discipline for miss-triggered fetches.
+- **The property grants only its carrying project.** A property value names a repository and a
+  level; the project list is derived from where the property lives, so a project admin can
+  never widen access to a project they do not own.
+- **Per-project levels, checked on the resolved project.** A repository may read one project and
+  write another. Write routes need the write level on the project the pre-flight resolves (or,
+  for a create, on the project in the body), so the decision follows Jira's answer, not the
+  spelling of the key.
+- **The route picks the OAuth client, not the grant.** Read routes use the read client, write
+  routes the write one, pre-flights included — with one service user behind both clients,
+  visibility is the same either way, and the write client is used only for writes.
+- **A malformed property skips its project, not the fetch.** The security impact equals failing
+  the whole fetch (that project loses its grant) without denying everyone else's refresh; the
+  skip is logged as `grants_skip`.
 - **Narrow JQL, no rewriting.** Wrapping a query as `project in (...) AND (...)` by
   concatenation is unsafe (`status = Open) OR (project = OTHER` escapes it), and rewriting would
   change what the user wrote.
@@ -460,11 +572,14 @@ Not run with `--execute`: no GCP resource has been created by this repository.
 | Error | Cause | Fix |
 |---|---|---|
 | `"code":"unauthenticated"` on every call | Wrong audience, an expired token, or the token in another header | Fetch the OIDC token with the gateway's audience, send it as `Authorization: Bearer`, refresh from its `exp` |
-| `"code":"not_granted"` on every call | The repository or one of its ids is not in the grant table, or the cloud id differs | Check `repository`, `repository_id`, `repository_owner_id` (`render.py --verify-ids`) and `cloudId` |
-| `"code":"not_granted"` on one issue | The issue moved out of a granted project, or the pre-flight failed | Check the issue's current key; the log line's `reason` says `pre-flight` |
+| `"code":"not_granted"` on every call | The repository or one of its ids is not in any project's property, or the cloud id differs | Check the property's `repository`, `repository_id`, `repository_owner_id` and the config's `cloud_id`; look for a `grants_skip` warning, and remember a property with wrong ids matches no token at all |
+| `"code":"not_granted"` on one issue | The issue moved out of a granted project, the pre-flight failed, or a write route on a project granted read only | Check the issue's current key and the project's level; the log line's `reason` says which |
 | `"code":"jql_grammar"` | The poll query is wider than the grammar | Simplify `tracker.jira.poll.query` to the forms above |
 | `"code":"query_not_allowed"` | fullsend sent a parameter the gateway does not list | Add it to the route in `internal/policy` |
 | `"code":"upstream_auth"` | The OAuth client files are wrong or the token endpoint refused them | Check the `token_fetch` log line's `outcome` and `token_endpoint_status` |
+| `grants_fetch` warnings, grants still served | A refresh failed (Jira down, rate limited) and the last good table is in use | Retry happens on the next tick; check the `outcome` word |
+| startup exits with `grants fetch from cloud ...` | The startup fetch failed: Jira unreachable, the read client refused, or the property walk broke | Check the read client's Secret Manager mounts and the site; the gateway does not start without a table |
+| `grants_skip` warnings | A project's property is malformed or conflicts with another project's grant for the same repository | Fix the property value (jira-props `get` shows it); only that project's grant is held back |
 | `deploy: secret ... has no ENABLED version` | A client secret was not created | Create it in Secret Manager, then rerun `deploy` |
 | `render.py`: `... exceeds GOMEMLIMIT` | `CONCURRENCY` or `MAX_RESPONSE_BYTES` too high for `MEMORY` | Lower one of them, or raise `MEMORY` |
 | `"code":"upstream_error"` with `Retry-After` on an issue call | Jira rate-limited the pre-flight | Retry after the given seconds |
