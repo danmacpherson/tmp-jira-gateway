@@ -137,6 +137,11 @@ func TestFetchPaginationAndTable(t *testing.T) {
 	if store.Len() != 2 {
 		t.Fatalf("store holds %d grants", store.Len())
 	}
+	// All lists every grant, sorted by repository.
+	all := store.All()
+	if len(all) != 2 || all[0].Repository != "o/one" || all[1].Repository != "o/two" {
+		t.Fatalf("All = %+v", all)
+	}
 }
 
 func TestFetchWalksPages(t *testing.T) {

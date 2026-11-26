@@ -26,6 +26,12 @@ import (
 // Jira or Atlassian.
 const HealthPath = "/healthz"
 
+// DebugPath answers the effective grant table without authentication.
+// It exists only when the config sets debug, a dev flag: the table names
+// repositories and projects, so leave debug off anywhere untrusted.
+// Like HealthPath it never calls Jira or Atlassian.
+const DebugPath = "/debug"
+
 // Audit reasons for refusals decided outside the policy package.
 const (
 	reasonUnauthenticated = "unauthenticated"
@@ -49,6 +55,13 @@ type Verifier interface {
 // *config.Config, or the dynamic one in *grants.Manager.
 type GrantSource interface {
 	Lookup(repository string) *config.Grant
+}
+
+// GrantLister is a GrantSource that can also list the whole table (the
+// debug route). *config.Config, *grants.Store and *grants.Manager
+// satisfy it.
+type GrantLister interface {
+	All() []*config.Grant
 }
 
 // Handler serves the gateway.
@@ -76,6 +89,10 @@ func (h *Handler) now() time.Time {
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.RequestURI == HealthPath && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		return
+	}
+	if h.Config.Debug && r.RequestURI == DebugPath && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+		h.serveDebug(w)
 		return
 	}
 	start := h.now()
@@ -245,6 +262,27 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// body: these are Jira's answers to an allowed call.
 	rec.Status = res.Status
 	writeUpstream(w, res)
+}
+
+// serveDebug answers the grant table the handler currently authorizes
+// against, in the config file's wire shape: one entry per repository and
+// level, everything sorted. Dynamic says whether the table was fetched
+// from Jira (true) or read from the config file (false).
+func (h *Handler) serveDebug(w http.ResponseWriter) {
+	grants := h.Grants
+	if grants == nil {
+		grants = h.Config
+	}
+	entries := []config.GrantEntry{}
+	if lister, ok := grants.(GrantLister); ok {
+		for _, g := range lister.All() {
+			entries = append(entries, g.Entries()...)
+		}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"dynamic": h.Config.GrantsPropertyKey != "",
+		"grants":  entries,
+	})
 }
 
 // passThrough reports whether an upstream status is returned to the

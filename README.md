@@ -104,6 +104,7 @@ secret or touching the network.
 | `cloud_id` | required with `grants_property_key` | The Jira site the dynamic grant fetch walks |
 | `grants_property_key` | unset | When set, grants are fetched from this Jira project entity property (see [Grants](#grants)); a static `grants` array is then refused |
 | `grants_refresh_seconds` | 300 (0 or 60–3600) | How often the dynamic table is refreshed, and the shortest window for a fetch a lookup miss triggers; 0 means the startup fetch only |
+| `debug` | false | Adds `GET /debug`, which answers the effective grant table without authentication — a dev flag, see [Responses](#responses) |
 | `grants` | required without `grants_property_key` | The static grant table; see below |
 
 The client id and secret come only from files (Secret Manager mounts), never from flags, the
@@ -432,6 +433,12 @@ fullsend cannot mistake it for a refusal of its own token. Do not retry `upstrea
 `GET /healthz` answers `200 {"status":"ok"}` without authentication and without calling Jira or
 Atlassian.
 
+When the config sets `debug` (a dev flag, `DEBUG` in `gateway.env`), `GET /debug` answers the
+grant table the gateway currently authorizes against — one entry per repository and level, in
+the config file's shape, plus whether the table is dynamic — the same way: without
+authentication and without calling Jira. The table names repositories and projects, so leave
+`debug` off anywhere untrusted.
+
 ## Logs
 
 One JSON line per event on stdout (Cloud Logging reads `severity`). Each process has a random
@@ -467,16 +474,19 @@ Prerequisites:
   the projects whose grant properties can be harvested.
 - Each granted project's entity property set with jira-props (see [Grants](#grants)); with the
   default `GRANTS_PROPERTY_KEY` the static grants file is not read at all.
-- `deploy/gateway.local.env` (git-ignored): your GCP project id as `P=<your-project-id>`, and
-  your site's cloud id as `CLOUD_ID=<cloud-id>` (the one in `gateway.env` is a placeholder).
+- `deploy/gateway.local.env` (git-ignored): your own values, one `KEY=VALUE` per line; it may
+  override any `gateway.env` setting — typically your GCP project id as
+  `P=<your-project-id>` and your site's cloud id as `CLOUD_ID=<cloud-id>` (the one in
+  `gateway.env` is a placeholder).
 - `gcloud`, `podman`, `curl`, `jq`, `python3`, `go`.
 
 Settings are in `deploy/gateway.env`, among them `CLOUD_ID`, `GRANTS_PROPERTY_KEY` (empty
-means: render the static `--grants file` instead of dynamic grants) and
-`GRANTS_REFRESH_SECONDS`. `render.py` refuses a project id without `dev` as one of its
-hyphen-separated parts or with a `prod` part, `MIN_INSTANCES` above `MAX_INSTANCES`, a memory
-size that does not fit the [memory budget](#memory), and the dynamic keys in inconsistent
-combinations. The deploy step sets `GOMEMLIMIT` (80% of `MEMORY`, 409MiB by default).
+means: render the static `--grants file` instead of dynamic grants), `GRANTS_REFRESH_SECONDS`,
+and `DEBUG` (adds the `/debug` route; dev only). `render.py` refuses a project id without `dev`
+as one of its hyphen-separated parts or with a `prod` part, `MIN_INSTANCES` above
+`MAX_INSTANCES`, a memory size that does not fit the [memory budget](#memory), and the dynamic
+keys in inconsistent combinations. The deploy step sets `GOMEMLIMIT` (80% of `MEMORY`, 409MiB
+by default).
 
 | Step | What it does |
 |---|---|
@@ -580,6 +590,7 @@ Not run with `--execute`: no GCP resource has been created by this repository.
 | `grants_fetch` warnings, grants still served | A refresh failed (Jira down, rate limited) and the last good table is in use | Retry happens on the next tick; check the `outcome` word |
 | startup exits with `grants fetch from cloud ...` | The startup fetch failed: Jira unreachable, the read client refused, or the property walk broke | Check the read client's Secret Manager mounts and the site; the gateway does not start without a table |
 | `grants_skip` warnings | A project's property is malformed or conflicts with another project's grant for the same repository | Fix the property value (jira-props `get` shows it); only that project's grant is held back |
+| `/debug` answers 401 | The config has `debug` false (the default): the route does not exist | Set `DEBUG=true` in `gateway.env`, render and deploy again — dev aid only, the table is unauthenticated |
 | `deploy: secret ... has no ENABLED version` | A client secret was not created | Create it in Secret Manager, then rerun `deploy` |
 | `render.py`: `... exceeds GOMEMLIMIT` | `CONCURRENCY` or `MAX_RESPONSE_BYTES` too high for `MEMORY` | Lower one of them, or raise `MEMORY` |
 | `"code":"upstream_error"` with `Retry-After` on an issue call | Jira rate-limited the pre-flight | Retry after the given seconds |

@@ -178,6 +178,19 @@ func TestPreflightCacheSeconds(t *testing.T) {
 	}
 }
 
+func TestDebugField(t *testing.T) {
+	c, err := Parse([]byte(good))
+	if err != nil || c.Debug {
+		t.Fatalf("debug default = %v (%v)", c.Debug, err)
+	}
+	if _, err := Parse([]byte(strings.Replace(good, `"audience"`, `"debug": true, "audience"`, 1))); err != nil {
+		t.Fatalf("debug true rejected: %v", err)
+	}
+	if _, err := Parse([]byte(strings.Replace(good, `"audience"`, `"debug": "true", "audience"`, 1))); err == nil {
+		t.Fatal("debug accepted a string")
+	}
+}
+
 // TestNewGrantAndAddProject: the shared constructor for config entries
 // and Jira property values.
 func TestNewGrantAndAddProject(t *testing.T) {

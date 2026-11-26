@@ -63,6 +63,15 @@ class RenderTest(unittest.TestCase):
         self.assertEqual(len(cfg["grants"]), 4)
         self.assertTrue(cfg["read_client_secret_file"].startswith("/etc/jira-gateway/"))
         self.assertNotIn("grants_property_key", cfg)
+        self.assertIs(cfg["debug"], False)
+
+    def test_debug_flag(self):
+        self.set_env("DEBUG=false", "DEBUG=true")
+        cfg = json.loads(render.render(self.grants))
+        self.assertIs(cfg["debug"], True)
+        self.set_env("DEBUG=true", "DEBUG=yes")
+        with self.assertRaises(ValueError):
+            render.load_env()
 
     def test_rejections(self):
         g = self.good()
@@ -156,10 +165,21 @@ class RenderTest(unittest.TestCase):
         (self.dir / "gateway.local.env").write_text("# mine\nP=my-team-dev-gateway\n")
         self.assertEqual(render.load_env()["P"], "my-team-dev-gateway")
 
-    def test_local_env_takes_only_the_project(self):
-        (self.dir / "gateway.local.env").write_text("P=my-team-dev-gateway\nN=other-name\n")
-        with self.assertRaises(ValueError):
-            render.load_env()
+    def test_local_env_overrides_any_setting(self):
+        self.enable_dynamic()
+        (self.dir / "gateway.local.env").write_text(
+            "# mine\nP=my-team-dev-gateway\nCLOUD_ID=99999999-8888-7777-6666-555555555555\n"
+        )
+        env = render.load_env()
+        self.assertEqual(env["P"], "my-team-dev-gateway")
+        self.assertEqual(env["CLOUD_ID"], "99999999-8888-7777-6666-555555555555")
+
+    def test_local_env_rejects_unknown_and_duplicate_keys(self):
+        for text in ("X=foo\n", "P=a\nP=b\n"):
+            with self.subTest(text=text):
+                (self.dir / "gateway.local.env").write_text(text)
+                with self.assertRaises(ValueError):
+                    render.load_env()
 
     def test_memory_budget(self):
         self.set_env("CONCURRENCY=10", "CONCURRENCY=80")

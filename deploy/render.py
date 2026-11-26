@@ -37,6 +37,7 @@ ENV_KEYS = (
     "CLOUD_ID",
     "GRANTS_PROPERTY_KEY",
     "GRANTS_REFRESH_SECONDS",
+    "DEBUG",
 )
 INT_KEYS = ("MAX_INSTANCES", "CONCURRENCY", "CPU", "MAX_RESPONSE_BYTES", "FILTER_SLOTS")
 # These may be empty: an empty GRANTS_PROPERTY_KEY renders the static grants file
@@ -45,10 +46,10 @@ OPTIONAL_EMPTY = ("CLOUD_ID", "GRANTS_PROPERTY_KEY")
 # This deploy is for a dev project only: the project id must have "dev" as one of its
 # hyphen-separated parts and must not have "prod" or "production" as one.
 PROJECT_ID = re.compile(r"^[a-z][a-z0-9-]{4,28}[a-z0-9]$")
-# Your own project id goes in this git-ignored file as P=<id>, not in gateway.env.
+# Your own values go in this git-ignored file, one KEY=VALUE per line: it may
+# override any gateway.env setting (typically P, and the site's CLOUD_ID).
 LOCAL_ENV = "gateway.local.env"
-# gateway.local.env may also override CLOUD_ID with the real site's cloud id.
-LOCAL_KEYS = ("P", "CLOUD_ID")
+LOCAL_KEYS = ENV_KEYS
 # Memory budget per request in flight, in copies of a maximum-size response: the read
 # buffer (up to 2 copies while it grows) plus the filter (measured at about 3 copies by
 # internal/respfilter TestStripMemoryBudget, which asserts at most 12). 12 is the
@@ -94,8 +95,12 @@ def load_env() -> dict:
             if not line or line.startswith("#"):
                 continue
             key, sep, value = line.partition("=")
-            if not sep or key not in LOCAL_KEYS or key in seen or not SAFE_VALUE.match(value):
-                raise ValueError(f"{LOCAL_ENV}:{n}: expected KEY=VALUE with KEY in {LOCAL_KEYS} and a plain value")
+            if not sep or key not in LOCAL_KEYS or key in seen:
+                raise ValueError(f"{LOCAL_ENV}:{n}: expected KEY=VALUE with KEY in {sorted(LOCAL_KEYS)} and a plain value")
+            if value == "" and key not in OPTIONAL_EMPTY:
+                raise ValueError(f"{LOCAL_ENV}:{n}: {key} must not be empty")
+            if value and not SAFE_VALUE.match(value):
+                raise ValueError(f"{LOCAL_ENV}:{n}: expected KEY=VALUE with KEY in {sorted(LOCAL_KEYS)} and a plain value")
             seen.add(key)
             env[key] = value
     missing = [k for k in ENV_KEYS if k not in env]
@@ -135,6 +140,8 @@ def load_env() -> dict:
             raise ValueError("gateway.env: GRANTS_PROPERTY_KEY must be a property key")
     elif env["CLOUD_ID"]:
         raise ValueError("gateway.env: CLOUD_ID is only used with GRANTS_PROPERTY_KEY")
+    if env["DEBUG"] not in ("true", "false"):
+        raise ValueError("gateway.env: DEBUG must be true or false")
     return env
 
 
@@ -221,6 +228,7 @@ def render(grants_path: Path) -> str:
     cfg["audience"] = env["AUD"]
     cfg["max_response_bytes"] = int(env["MAX_RESPONSE_BYTES"])
     cfg["filter_slots"] = int(env["FILTER_SLOTS"])
+    cfg["debug"] = env["DEBUG"] == "true"
     if env["GRANTS_PROPERTY_KEY"]:
         # Dynamic grants: the gateway fetches the table from the Jira site's project
         # entity properties at startup (fail closed) and refreshes it; no static file.

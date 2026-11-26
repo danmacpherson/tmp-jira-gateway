@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"regexp"
+	"sort"
 
 	"github.com/waynesun09/tmp-jira-gateway/internal/strictjson"
 )
@@ -54,9 +55,10 @@ type Grant struct {
 	projectLevel map[string]string
 }
 
-// grantEntry is the config file's shape of one grants-array element:
-// one level applied to each of the entry's projects.
-type grantEntry struct {
+// GrantEntry is one grants-array element in the config file — one level
+// applied to each of the entry's projects — and the shape /debug
+// answers.
+type GrantEntry struct {
 	Repository        string   `json:"repository"`
 	RepositoryID      string   `json:"repository_id"`
 	RepositoryOwnerID string   `json:"repository_owner_id"`
@@ -69,7 +71,7 @@ type grantEntry struct {
 // happens once the whole file is parsed (Parse); unknown fields are
 // refused here.
 func (g *Grant) UnmarshalJSON(data []byte) error {
-	var e grantEntry
+	var e GrantEntry
 	dec := json.NewDecoder(bytes.NewReader(data))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&e); err != nil {
@@ -81,6 +83,29 @@ func (g *Grant) UnmarshalJSON(data []byte) error {
 		g.projectLevel[p] = e.Level
 	}
 	return nil
+}
+
+// Entries returns the grant in wire form: one entry per level, projects
+// sorted.
+func (g *Grant) Entries() []GrantEntry {
+	var out []GrantEntry
+	for _, lvl := range []string{LevelRead, LevelWrite} {
+		var ps []string
+		for p, l := range g.projectLevel {
+			if l == lvl {
+				ps = append(ps, p)
+			}
+		}
+		if len(ps) == 0 {
+			continue
+		}
+		sort.Strings(ps)
+		out = append(out, GrantEntry{
+			Repository: g.Repository, RepositoryID: g.RepositoryID, RepositoryOwnerID: g.RepositoryOwnerID,
+			CloudID: g.CloudID, Level: lvl, Projects: ps,
+		})
+	}
+	return out
 }
 
 // NewGrant returns a Grant reaching one project at one level, after
@@ -204,6 +229,11 @@ type Config struct {
 	// re-encoded) at once; excess callers wait up to 5 s, then get 503.
 	FilterSlots int `json:"filter_slots"`
 
+	// Debug enables the /debug route: it answers the effective grant
+	// table without authentication. A dev flag — the table names
+	// repositories and projects, so leave it off anywhere untrusted.
+	Debug bool `json:"debug"`
+
 	// CloudID is the Jira site the dynamic grant fetch walks: required
 	// with GrantsPropertyKey, refused without it.
 	CloudID string `json:"cloud_id"`
@@ -226,6 +256,13 @@ type Config struct {
 
 // Lookup returns the grant for a repository name, or nil.
 func (c *Config) Lookup(repository string) *Grant { return c.byRepo[repository] }
+
+// All returns every grant, sorted by repository (the /debug view).
+func (c *Config) All() []*Grant {
+	out := append([]*Grant(nil), c.Grants...)
+	sort.Slice(out, func(i, j int) bool { return out[i].Repository < out[j].Repository })
+	return out
+}
 
 var (
 	repoRe       = regexp.MustCompile(`^[A-Za-z0-9-]+/[A-Za-z0-9._-]+$`)

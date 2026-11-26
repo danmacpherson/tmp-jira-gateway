@@ -624,6 +624,75 @@ func TestDynamicGrantsSource(t *testing.T) {
 	}
 }
 
+// TestDebugRoute: GET /debug answers the effective grant table without
+// authentication, but only when the config sets debug; otherwise it is
+// refused like any unknown path.
+func TestDebugRoute(t *testing.T) {
+	e := newEnv(t)
+	wantError(t, "debug off", e.do(t, "GET", "/debug", "", "", nil), apierr.Unauthenticated)
+	e.h.Config.Debug = true
+	w := e.do(t, "GET", "/debug", "", "", nil)
+	if w.Code != 200 {
+		t.Fatalf("status %d %s", w.Code, w.Body)
+	}
+	if ct := w.Header().Get("Cache-Control"); ct != "no-store" {
+		t.Fatalf("Cache-Control %q", ct)
+	}
+	var got struct {
+		Dynamic bool                `json:"dynamic"`
+		Grants  []config.GrantEntry `json:"grants"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Dynamic || len(got.Grants) != 4 {
+		t.Fatalf("debug answer: %s", w.Body)
+	}
+	// The mixed grant renders one entry per level, projects sorted,
+	// everything by repository.
+	mixed := []config.GrantEntry{}
+	for _, g := range got.Grants {
+		if g.Repository == "org/mix" {
+			mixed = append(mixed, g)
+		}
+	}
+	if len(mixed) != 2 ||
+		mixed[0].Level != "read" || fmt.Sprint(mixed[0].Projects) != "[ABC]" ||
+		mixed[1].Level != "write" || fmt.Sprint(mixed[1].Projects) != "[DEF]" {
+		t.Fatalf("mixed grant entries: %+v", mixed)
+	}
+	if got.Grants[0].Repository != "org/mix" || got.Grants[3].Repository != "org/rw" {
+		t.Fatalf("entries not sorted: %+v", got.Grants)
+	}
+	wantError(t, "debug POST", e.do(t, "POST", "/debug", "", `{}`, nil), apierr.Unauthenticated)
+}
+
+// TestDebugRouteDynamic: the debug route answers the table the manager
+// fetched, and says so.
+func TestDebugRouteDynamic(t *testing.T) {
+	e := newDynamicEnv(t)
+	wantError(t, "debug off", e.do(t, "GET", "/debug", "", "", nil), apierr.Unauthenticated)
+	e.h.Config.Debug = true
+	w := e.do(t, "GET", "/debug", "", "", nil)
+	if w.Code != 200 {
+		t.Fatalf("status %d %s", w.Code, w.Body)
+	}
+	var got struct {
+		Dynamic bool                `json:"dynamic"`
+		Grants  []config.GrantEntry `json:"grants"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil {
+		t.Fatal(err)
+	}
+	if !got.Dynamic || len(got.Grants) != 2 {
+		t.Fatalf("debug answer: %s", w.Body)
+	}
+	if got.Grants[0].Repository != "org/dyn" || got.Grants[0].Level != "read" ||
+		got.Grants[1].Repository != "org/dyn2" || got.Grants[1].Level != "write" {
+		t.Fatalf("entries: %+v", got.Grants)
+	}
+}
+
 func TestFullsendDefaultQueriesForwardedUnchanged(t *testing.T) {
 	e := newEnv(t)
 	e.up.body = `{"issues":[],"isLast":true}`

@@ -12,6 +12,7 @@ package grants
 import (
 	"context"
 	"errors"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -61,6 +62,19 @@ func (s *Store) Len() int {
 		return 0
 	}
 	return len(s.byRepo)
+}
+
+// All returns every grant, sorted by repository.
+func (s *Store) All() []*config.Grant {
+	if s == nil {
+		return nil
+	}
+	out := make([]*config.Grant, 0, len(s.byRepo))
+	for _, g := range s.byRepo {
+		out = append(out, g)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Repository < out[j].Repository })
+	return out
 }
 
 // Manager serves grant lookups from a table fetched from Jira,
@@ -166,6 +180,9 @@ func (m *Manager) Lookup(repository string) *config.Grant {
 
 // Len returns the number of grants in the current table.
 func (m *Manager) Len() int { return m.store.Load().Len() }
+
+// All returns every grant in the current table, sorted by repository.
+func (m *Manager) All() []*config.Grant { return m.store.Load().All() }
 
 // start begins a fetch (reason: refresh or miss) unless one is running,
 // and returns the channel closed when it ends. A miss within
